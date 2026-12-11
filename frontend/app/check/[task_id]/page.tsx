@@ -17,22 +17,19 @@ import { useEffect, useRef } from "react";
 
 import { CheckProgress } from "@/components/CheckProgress";
 import { ErrorState } from "@/components/ErrorState";
-import { RepairPlan } from "@/components/RepairPlan";
+import { ReleaseReadiness } from "@/components/ReleaseReadiness";
 import { ResultTabs } from "@/components/ResultTabs";
 import { ScoreSummary } from "@/components/ScoreSummary";
 import { UploadGuidance, isUploadGuidanceCode } from "@/components/UploadGuidance";
 import { useCheckTask } from "@/hooks/use-check-task";
 import { exportReport } from "@/lib/export";
 import { addHistory, entryFromTaskStatus } from "@/lib/history";
-
-// UUID v4 format validation (case-insensitive)
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+import { TASK_ID_PATTERN } from "@/lib/recheck";
 
 export default function CheckPage() {
   const params = useParams<{ task_id: string }>();
   const taskId = params.task_id;
-  const isValidUuid = UUID_REGEX.test(taskId);
+  const isValidUuid = TASK_ID_PATTERN.test(taskId);
 
   const hook = useCheckTask();
   const { startPolling } = hook;
@@ -133,7 +130,6 @@ export default function CheckPage() {
             </Link>
           </div>
         </div>
-        {taskStatus && <ScoreSummary taskStatus={taskStatus} />}
         {/* key={taskId} remounts the results view when navigating between
             tasks, so per-task UI state (active tab, filters, page, expanded
             rows) does not leak across scans. */}
@@ -149,7 +145,17 @@ export default function CheckPage() {
           llmAnalysisStatus={hook.llmAnalysisStatus}
           qualityReport={hook.qualityReport}
           qualityReportStatus={hook.qualityReportStatus}
-          renderRepairPlan={(plan) => <RepairPlan plan={plan} />}
+          renderOverview={(openRepairGroup) => taskStatus && (
+            <>
+              <ReleaseReadiness
+                task={taskStatus}
+                assessment={hook.scanResult?.release_assessment}
+                repairPlan={hook.repairPlan}
+                openRepairGroup={openRepairGroup}
+              />
+              <ScoreSummary taskStatus={taskStatus} />
+            </>
+          )}
         />
       </main>
     );

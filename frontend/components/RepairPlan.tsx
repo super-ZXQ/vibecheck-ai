@@ -79,6 +79,8 @@ export function RepairPlan({ plan }: RepairPlanProps) {
           repair_groups.map((group, i) => (
             <div
               key={group.group_id || i}
+              id={`repair-group-${group.group_id}`}
+              tabIndex={-1}
               className={`repair-group ${group.blocking ? "repair-group-blocking" : ""}`}
             >
               <div className="repair-group-header">

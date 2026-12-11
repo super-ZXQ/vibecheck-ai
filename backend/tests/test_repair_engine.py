@@ -233,8 +233,7 @@ class TestRepairPolicy:
 
     # --- 9 repair_template_key mappings ---
 
-    def test_all_9_template_keys_have_explicit_mappings(self):
-        assert len(KNOWN_TEMPLATE_KEYS) == 9
+    def test_all_template_keys_have_explicit_mappings(self):
         for key in KNOWN_TEMPLATE_KEYS:
             actions = get_template_actions(key)
             assert actions is not None, f"Template key {key} returned None"
@@ -251,6 +250,7 @@ class TestRepairPolicy:
             "rotate_aws_credentials",
             "rotate_google_api_key",
             "rotate_private_key",
+            "review_private_key",
             "use_env_var_password",
             "use_env_var_secret",
             "use_env_var_connection_string",

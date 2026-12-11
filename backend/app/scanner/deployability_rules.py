@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 
+import yaml  # type: ignore[import-untyped]
+
 from app.scanner.base import (
     DEPLOYABILITY_PRODUCTION_DIMENSION,
     Confidence,
@@ -360,6 +362,14 @@ class DeployabilityProbe(RepositoryProbe):
 
         if _is_compose_file(name):
             self.has_compose = True
+            try:
+                # Check syntax without loading YAML objects, resolving
+                # includes or expanding aliases in repository-controlled files.
+                for _ in yaml.parse(text, Loader=yaml.SafeLoader):
+                    pass
+            except (yaml.YAMLError, RecursionError):
+                self.invalid_configs.add(file_path)
+                return
             self.compose_paths.add(file_path)
             pending_start_indent: int | None = None
             for line in lines:
@@ -746,7 +756,7 @@ class DeployabilityProbe(RepositoryProbe):
             if not (docker_state.final_has_start or self.compose_has_start):
                 findings.append(_finding("D009_DOCKER_MISSING_START", path))
 
-        if self.has_compose and not self.dockerfiles:
+        if self.compose_paths and not self.dockerfiles:
             compose_path = min(self.compose_paths)
             if self.compose_root_user or not self.compose_non_root_user:
                 findings.append(_finding("D008_DOCKER_ROOT_USER", compose_path))

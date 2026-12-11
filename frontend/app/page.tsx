@@ -28,6 +28,7 @@ import {
   NETWORK_ERROR_MESSAGE,
 } from "@/lib/error-messages";
 import { clearHistory, getHistory, type HistoryEntry } from "@/lib/history";
+import { readComparisonTaskId, resultHref } from "@/lib/recheck";
 import { normalizeGitHubRepoUrl } from "@/lib/repository-url.mjs";
 
 // Upload convenience pre-check (the backend enforces authoritative caps).
@@ -161,6 +162,7 @@ export default function Home() {
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadHighlight, setUploadHighlight] = useState(false);
+  const [baseline, setBaseline] = useState<string | null>(null);
   const uploadCardRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -170,10 +172,14 @@ export default function Home() {
   // ?upload=1 (from the failure-page guidance) scrolls to and highlights
   // the upload card so the user can switch to a local upload directly.
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    if (new URLSearchParams(window.location.search).get("upload") !== "1") {
-      return;
+    const params = new URLSearchParams(window.location.search);
+    const comparisonId = readComparisonTaskId(params);
+    setBaseline(comparisonId);
+    const repo = params.get("repo");
+    if (repo && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(repo)) {
+      setRepoUrl(repo);
     }
+    if (params.get("upload") !== "1") return;
     setUploadHighlight(true);
     const scrollTimer = setTimeout(() => {
       uploadCardRef.current?.scrollIntoView({
@@ -200,7 +206,7 @@ export default function Home() {
     try {
       const response = await submitCheck(normalized);
       // Redirect to check page — polling happens there
-      router.push(`/check/${response.task_id}`);
+      router.push(resultHref(response.task_id, baseline));
     } catch (err) {
       if (err instanceof ApiConfigError) {
         setError(CONFIG_ERROR_MESSAGE);
@@ -257,7 +263,7 @@ export default function Home() {
 
     try {
       const response = await submitUpload(mode, files);
-      router.push(`/check/${response.task_id}`);
+      router.push(resultHref(response.task_id, baseline));
     } catch (err) {
       if (err instanceof ApiConfigError) {
         setUploadError(CONFIG_ERROR_MESSAGE);
@@ -296,10 +302,11 @@ export default function Home() {
         <div className="hero-badge-row">
           <FeaturePill>安全下载</FeaturePill>
           <FeaturePill>敏感信息扫描</FeaturePill>
-          <FeaturePill>上线评分</FeaturePill>
+          <FeaturePill>上线判定</FeaturePill>
           <FeaturePill>AI 分析</FeaturePill>
         </div>
 
+        {baseline && <p className="upload-hint">提交修复后的同一个项目，即可与上次报告对比。</p>}
         <div className="hero-form-card">
           <form onSubmit={handleSubmit}>
             <div className="input-group">

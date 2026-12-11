@@ -584,6 +584,7 @@ _TEMPLATE_MAPPINGS: MappingProxyType = MappingProxyType({
         ACTION_UPDATE_GITIGNORE,
         ACTION_REVIEW_SECRET_USAGE,
     ),
+    "review_private_key": (ACTION_MANUAL_REVIEW_REQUIRED,),
     "use_env_var_password": (
         ACTION_MOVE_TO_ENVIRONMENT_VARIABLE,
         ACTION_REMOVE_HARDCODED_SECRET,
@@ -666,7 +667,7 @@ RULE_ALLOWED_TEMPLATE_KEYS: MappingProxyType = MappingProxyType({
     "R002_AWS_ACCESS_KEY": frozenset({"rotate_aws_credentials"}),
     "R003_AWS_SECRET_KEY": frozenset({"rotate_aws_credentials"}),
     "R004_GOOGLE_API_KEY": frozenset({"rotate_google_api_key"}),
-    "R005_PRIVATE_KEY": frozenset({"rotate_private_key"}),
+    "R005_PRIVATE_KEY": frozenset({"rotate_private_key", "review_private_key"}),
     "R006_PASSWORD_ASSIGNMENT": frozenset({"use_env_var_password"}),
     "R007_GENERIC_TOKEN_ASSIGNMENT": frozenset({
         "use_env_var_secret",

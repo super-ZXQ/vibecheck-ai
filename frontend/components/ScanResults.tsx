@@ -240,7 +240,7 @@ export function ScanResults({ scanResult, llmAnalysis }: ScanResultsProps) {
                 <th>文件</th>
                 <th>行号</th>
                 <th>代码片段</th>
-                <th>阻断</th>
+                <th>评分阻断</th>
                 <th>建议</th>
               </tr>
             </thead>

@@ -128,6 +128,32 @@ class TestUploadSuccess:
     """ZIP / tar.gz / folder uploads that run to completion."""
 
     @pytest.mark.asyncio
+    async def test_release_gate_for_fixed_dockerfile(self, client):
+        command = b'USER 10001\nCMD ["node", "index.js"]\n'
+        for dockerfile, expected_status in (
+            (command, "blocked"),
+            (b"FROM node:22.16.0\n" + command, "no_blockers_found"),
+        ):
+            archive = make_zip([("demo/Dockerfile", dockerfile)])
+            response = client.post(
+                "/api/check/upload",
+                files={"file": ("demo.zip", archive, "application/zip")},
+                data={"mode": "archive"},
+            )
+            assert response.status_code == 202
+
+            task_id = response.json()["task_id"]
+            await background_runner._process_task(task_id)
+            assert client.get(f"/api/check/{task_id}").json()["security_score"] == 100
+
+            result = client.get(f"/api/check/{task_id}/result")
+            assert result.status_code == 200
+            assessment = result.json()["release_assessment"]
+            assert assessment["status"] == expected_status
+            expected_rules = ["D006_DOCKER_MISSING_FROM"] if expected_status == "blocked" else []
+            assert [issue["rule_id"] for issue in assessment["blockers"]] == expected_rules
+
+    @pytest.mark.asyncio
     async def test_zip_upload_completes_full_pipeline(self, client, test_db):
         """A ZIP upload is staged, processed, and reports results."""
         response = client.post(

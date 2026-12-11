@@ -1071,7 +1071,8 @@ body::before {
   letter-spacing: -0.02em;
 }
 
-.score-verdict {
+.score-verdict,
+.release-verdict {
   font-size: 1.05rem;
   font-weight: 700;
   padding: 5px 14px;
@@ -1079,16 +1080,82 @@ body::before {
   display: inline-block;
 }
 
-.score-blocked-tag {
-  display: inline-block;
-  margin-left: 8px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: linear-gradient(135deg, var(--danger), #dc2626);
-  color: #fff;
-  font-size: 0.78rem;
-  font-weight: 700;
-  box-shadow: 0 3px 10px -3px rgba(239, 68, 68, 0.5);
+.release-header,
+.release-header > div,
+.release-issue-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 0.85rem;
+}
+
+.release-header {
+  justify-content: space-between;
+}
+
+.release-header h2 {
+  font-size: 1.2rem;
+}
+
+.release-card h3 {
+  font-size: 1rem;
+  margin-bottom: 0.5rem;
+}
+
+.release-meta,
+.release-location,
+.release-priorities li p {
+  color: var(--text-secondary);
+  font-size: 0.88rem;
+  margin-top: 0.35rem;
+}
+
+.release-location {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.release-priorities,
+.release-comparison {
+  margin-top: 1rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--border);
+}
+
+.release-priorities ol {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr));
+  gap: 0.75rem;
+}
+
+.release-priorities li {
+  padding: 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.release-priorities li button {
+  margin-top: 0.65rem;
+}
+
+.release-comparison summary {
+  margin-top: 0.55rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.release-diff-group {
+  margin-top: 0.7rem;
+  font-size: 0.88rem;
+}
+
+.release-diff-group ul {
+  padding-left: 1.2rem;
+}
+
+.release-diff-group li + li {
+  margin-top: 0.35rem;
 }
 
 .verdict-pass {

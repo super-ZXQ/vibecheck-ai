@@ -121,6 +121,25 @@ export interface ScanError {
   error_message: string;
 }
 
+export interface ReleaseIssue {
+  rule_id: string;
+  rule_name: string;
+  file_path: string;
+  line_start: number | null;
+  count: number;
+}
+
+export interface ReleaseAssessment {
+  policy_version: number;
+  status: "blocked" | "review_required" | "no_blockers_found";
+  blocker_count: number;
+  blockers: ReleaseIssue[];
+  blockers_truncated: boolean;
+  review_count: number;
+  review_items: ReleaseIssue[];
+  coverage_complete: boolean;
+}
+
 export interface ScanResult {
   schema_version: number;
   findings: Finding[];
@@ -128,6 +147,7 @@ export interface ScanResult {
   skipped_files: SkippedFile[];
   scan_errors: ScanError[];
   summary: ScanSummary;
+  release_assessment?: ReleaseAssessment;
 }
 
 // ---------------------------------------------------------------------------

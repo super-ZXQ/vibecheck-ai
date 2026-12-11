@@ -14,7 +14,7 @@
 
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { AssessmentDetails } from "@/components/AssessmentDetails";
 import LLMAnalysis from "@/components/LLMAnalysis";
@@ -45,8 +45,7 @@ interface ResultTabsProps {
   llmAnalysisStatus: ResultTabStatus;
   qualityReport: QualityReport | null;
   qualityReportStatus: ResultTabStatus;
-  /** Optional render override for the repair plan tab. */
-  renderRepairPlan?: (plan: RepairPlan) => React.ReactNode;
+  renderOverview?: (openRepairGroup: (groupId: string) => void) => React.ReactNode;
 }
 
 const STATUS_ARIA: Record<ResultTabStatus, string> = {
@@ -156,7 +155,7 @@ export function ResultTabs({
   llmAnalysisStatus,
   qualityReport,
   qualityReportStatus,
-  renderRepairPlan,
+  renderOverview,
 }: ResultTabsProps) {
   const [activeTab, setActiveTab] = useState<TabKey>("scan");
   // Lazy keep-alive: render a panel only after its tab is first opened,
@@ -165,9 +164,18 @@ export function ResultTabs({
     () => new Set<TabKey>(["scan"]),
   );
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [repairFocus, setRepairFocus] = useState<{ groupId: string } | null>(null);
+
+  useEffect(() => {
+    if (repairFocus) document.getElementById(`repair-group-${repairFocus.groupId}`)?.focus();
+  }, [repairFocus]);
 
   return (
     <div>
+      {renderOverview?.((groupId) => {
+        selectTab("repair");
+        setRepairFocus({ groupId });
+      })}
       {/* Tab bar */}
       <div className="tabs" role="tablist" aria-label="检测结果">
         {TAB_KEYS.map((key, index) => {
@@ -271,9 +279,7 @@ export function ResultTabs({
         <TabContent
           status={repairPlanStatus}
           data={repairPlan}
-          renderContent={(data) =>
-            renderRepairPlan ? renderRepairPlan(data) : <RepairPlanView plan={data} />
-          }
+          renderContent={(data) => <RepairPlanView plan={data} />}
         />
       );
     }
