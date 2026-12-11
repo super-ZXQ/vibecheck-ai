@@ -83,6 +83,7 @@ def _mock_extract(tmp_path):
 class TestAtomicClaim:
     def test_concurrent_claims_unique(self, test_db, monkeypatch):
         monkeypatch.setattr(settings, "max_task_attempts", 3)
+        monkeypatch.setattr(settings, "max_running_tasks", 20)
         for i in range(20):
             task_manager.create_task(
                 f"https://github.com/u/r{i}", "u", f"r{i}"

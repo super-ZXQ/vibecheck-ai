@@ -6,6 +6,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -16,11 +17,30 @@ from app.db.models import (
     ScanResultRow,
     TaskRow,
 )
-from app.db.repositories.tasks import STATUS_COMPLETED
+from app.db.repositories.tasks import STATUS_COMPLETED, STATUS_RUNNING
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+async def lock_result_claim(session: AsyncSession, task_id: str, worker_id: str) -> bool:
+    """Fence report writes in the same transaction as the result mutation."""
+    row = await session.get(TaskRow, task_id, with_for_update=True, populate_existing=True)
+    return (
+        row is not None
+        and row.status == STATUS_RUNNING
+        and row.worker_id == worker_id
+        and row.cancelled_at is None
+        and row.lease_expires_at is not None
+        and row.lease_expires_at > _now()
+    )
+
+
+async def clear_attempt_results(session: AsyncSession, task_id: str) -> None:
+    """Discard prior attempt snapshots, including optional report stages."""
+    for table in (ScanResultRow, AssessmentResultRow, RepairResultRow, LlmAnalysisResultRow, QualityCheckResultRow):
+        await session.execute(delete(table).where(table.task_id == task_id))
 
 
 def _as_dt(value):
@@ -195,9 +215,12 @@ async def save_assessment(
     score: int,
     verdict: str,
     source_scan_updated_at: str,
-) -> None:
+) -> dict[str, Any]:
     now = _now()
     existing = await session.get(AssessmentResultRow, task_id)
+    created = existing.created_at if existing is not None else now
+    snapshot = {**assessment_json, "created_at": created.isoformat(), "updated_at": now.isoformat()}
+    encoded = json.dumps(snapshot, ensure_ascii=False)
     if existing is None:
         session.add(
             AssessmentResultRow(
@@ -205,33 +228,25 @@ async def save_assessment(
                 schema_version=schema_version,
                 policy_version=policy_version,
                 assessment_scope=assessment_scope,
-                assessment_json=(  # type: ignore[arg-type]
-                
-                json.dumps(assessment_json, ensure_ascii=False)
-                if isinstance(assessment_json, dict)
-                else assessment_json
-            ),
+                assessment_json=encoded,
                 score=score,
                 verdict=verdict,
                 source_scan_updated_at=source_scan_updated_at,
-                created_at=_as_dt(now),
-                updated_at=_as_dt(now),
+                created_at=created,
+                updated_at=now,
             )
         )
     else:
         existing.schema_version = schema_version
         existing.policy_version = policy_version
         existing.assessment_scope = assessment_scope
-        existing.assessment_json = (  # type: ignore[assignment]
-            json.dumps(assessment_json, ensure_ascii=False)
-            if isinstance(assessment_json, dict)
-            else assessment_json
-        )
+        existing.assessment_json = encoded
         existing.score = score
         existing.verdict = verdict
         existing.source_scan_updated_at = source_scan_updated_at
         existing.updated_at = now
     await session.flush()
+    return snapshot
 
 
 async def get_repair_plan_available(session: AsyncSession, task_id: str) -> bool:
@@ -303,9 +318,12 @@ async def save_repair_plan(
     source_assessment_policy_version: str,
     created_at: Any | None = None,
     updated_at: Any | None = None,
-) -> None:
+) -> dict[str, Any]:
     now = _as_dt(updated_at) if updated_at is not None else _now()
     existing = await session.get(RepairResultRow, task_id)
+    created = existing.created_at if existing is not None else _as_dt(created_at or now)
+    snapshot = {**repair_json, "created_at": created.isoformat(), "updated_at": now.isoformat()}
+    encoded = json.dumps(snapshot, ensure_ascii=False)
     if existing is None:
         session.add(
             RepairResultRow(
@@ -313,19 +331,14 @@ async def save_repair_plan(
                 schema_version=schema_version,
                 policy_version=policy_version,
                 repair_scope=repair_scope,
-                repair_json=(  # type: ignore[arg-type]
-                
-                json.dumps(repair_json, ensure_ascii=False)
-                if isinstance(repair_json, dict)
-                else repair_json
-            ),
+                repair_json=encoded,
                 plan_status=plan_status,
                 total_repair_groups=total_repair_groups,
                 blocking_repair_groups=blocking_repair_groups,
                 source_scan_updated_at=source_scan_updated_at,
                 source_assessment_updated_at=source_assessment_updated_at,
                 source_assessment_policy_version=source_assessment_policy_version,
-                created_at=_as_dt(created_at) if created_at is not None else now,
+                created_at=created,
                 updated_at=now,
             )
         )
@@ -333,11 +346,7 @@ async def save_repair_plan(
         existing.schema_version = schema_version
         existing.policy_version = policy_version
         existing.repair_scope = repair_scope
-        existing.repair_json = (  # type: ignore[assignment]
-            json.dumps(repair_json, ensure_ascii=False)
-            if isinstance(repair_json, dict)
-            else repair_json
-        )
+        existing.repair_json = encoded
         existing.plan_status = plan_status
         existing.total_repair_groups = total_repair_groups
         existing.blocking_repair_groups = blocking_repair_groups
@@ -346,6 +355,7 @@ async def save_repair_plan(
         existing.source_assessment_policy_version = source_assessment_policy_version
         existing.updated_at = _as_dt(now)
     await session.flush()
+    return snapshot
 
 
 async def get_llm_analysis_available(session: AsyncSession, task_id: str) -> bool:

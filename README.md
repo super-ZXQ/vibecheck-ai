@@ -16,6 +16,7 @@
 - **检测流程可视化**：下载 → 解压 → 扫描 → 评估 → 修复 → 分析，六步进度指示 + 实时百分比与文件/大小统计。
 - **发现问题清单**：按严重程度分级，支持按维度筛选、按严重性筛选、关键词搜索与分页。
 - **安全评估**：默认折叠的评分明细与评分上限，逐条可展开查看依据。
+- **源码缺陷检查**。报告定位 Python、JavaScript、TypeScript 的语法错误，以及 Python 恒真断言、重复字典键和超长函数。支持对可验证的单行元组断言生成本地补丁。覆盖不完整时，报告会标明缺失范围。
 - **修复计划**：按维度分组的可复制修复指令，支持一键复制整段 Agent Prompt，并提供「不会自动执行」免责声明。
 - **LLM 分析**：基于非阻断式分析生成修复建议，结果不可用时自动回退到模板。
 - **每用户 LLM 配置**：用户可在页头填写自己的 LLM API Key / Base URL / 模型，凭据仅存于浏览器 localStorage，随检测请求以 `X-LLM-*` 请求头发送，后端仅在进程内存中用于本次检测的 LLM 分析阶段，不落库、不记录日志、不返回给任何调用方，任务结束即释放。
@@ -60,9 +61,9 @@ Retry / Recovery / Cancel / Dedup
 | 环节 | 做法 |
 | --- | --- |
 | 入队 | 有界 pending / running；满则 `429 QUEUE_FULL`；同仓运行中任务 coalesce |
-| Claim | `SELECT ... FOR UPDATE SKIP LOCKED` + 每次 claim 唯一 `worker_id` 围栏令牌 |
+| Claim | PostgreSQL 事务锁统一分配并发名额，`FOR UPDATE SKIP LOCKED` 领取任务并生成独立租约令牌 |
 | 存活 | lease 超时 + heartbeat；dispatcher 周期 reaper 回收过期任务 |
-| 纠错 | 有界重试、失败恢复、幂等取消、结果去重（`reused_from_task_id`） |
+| 纠错 | 结果写入和租约校验在同一事务。重新领取任务时清理上次报告，避免混用不同次的结果 |
 | 读写路径 | Route → Service → Repository → SQLAlchemy 2 AsyncSession → PostgreSQL |
 | Schema | Alembic 为唯一权威；生产路径不 `create_all` |
 
@@ -83,7 +84,7 @@ Retry / Recovery / Cancel / Dedup
 | --- | --- |
 | `DATABASE_URL` | `postgresql+asyncpg://user:pass@host:5432/db` |
 | `MAX_PENDING_TASKS` | 5，满则 `429 QUEUE_FULL` |
-| `MAX_RUNNING_TASKS` | 2，有界并发 |
+| `MAX_RUNNING_TASKS` | 2，同一 PostgreSQL 数据库内所有调度进程共享的执行上限 |
 | `TASK_LEASE_SECONDS` / `TASK_HEARTBEAT_SECONDS` | lease / 心跳 |
 | `MAX_TASK_ATTEMPTS` | 3 |
 | `LEASE_REAPER_SECONDS` | 30，运行期 lease 回收 |
@@ -96,6 +97,12 @@ Retry / Recovery / Cancel / Dedup
 **兼容层说明**：`database._get_connection()` 等仅为测试/过渡兼容 facade，生产主路径是 Route → Service → Repository → SQLAlchemy AsyncSession → PostgreSQL。
 
 **Windows 本地 Docker 限制**：在部分 Windows + Docker Desktop 环境，`uvicorn`/asyncpg 可能出现 event loop/proactor 启动问题；此时可用 compose 启动 PostgreSQL，再在主机进程内运行 backend 完成业务验证。CI 与 Linux 容器环境不受此限制。
+
+## 本地修复与维护性门禁
+
+在 `backend` 目录运行 `python -m app.quality.fix_source /path/to/file.py` 预览断言修复。核对断言意图后，加 `--apply` 应用。工具会验证改动后的文件可以编译，并检查相应的恒真断言已消失。
+
+CI 会对比目标分支，阻止已确认的源码缺陷、新增越层导入，以及超出 100 行预算的函数继续增长。现有超长函数按各文件的长度基线逐步收紧。本地可在安装 `app/quality/analyzers/frontend_analyzer` 的锁定依赖后运行 `python -m app.quality.maintainability origin/main`。
 
 ## 快速开始
 

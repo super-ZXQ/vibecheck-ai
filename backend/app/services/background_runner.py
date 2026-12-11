@@ -1,4 +1,4 @@
-"""Background task dispatcher — single-instance bounded concurrency.
+"""Background task dispatcher with a shared PostgreSQL concurrency limit.
 
 Concurrency model:
 - Dispatcher loop continuously fills free execution slots (max_running_tasks).
@@ -12,10 +12,8 @@ Concurrency model:
 - Cancel is cooperative: workers check cancellation between stages.
 - Crash recovery: recover_expired_tasks_async() re-queues expired leases.
 
-Honest capability statement (README):
-This is **single-instance bounded concurrency** on PostgreSQL — not a
-distributed queue. The per-claim token fences status writes; DB transactions
-are the correctness boundary for claim/recover.
+The database serializes slot allocation across dispatcher instances.
+The per-claim token fences status transitions and report transactions.
 
 Pipeline stages:
   download → extract → scan → persist → assess → repair → llm → completed
@@ -96,6 +94,7 @@ from app.services.repair_service import (
     RepairPlanTooLargeError,
     generate_and_save_repair_plan,
 )
+from app.services.result_repository import ResultClaimLost, publish_for_attempt
 from app.services.scan_result_service import ScanResultTooLargeError, save_scan_result
 from app.services.task_errors import (
     DOWNLOAD_TIMEOUT as CAT_DOWNLOAD_TIMEOUT,
@@ -392,7 +391,7 @@ async def _download_and_extract(
     if download_result and download_result.commit_sha:
         try:
             await _ensure_owned(task_id, claim_token)
-            await set_resolved_commit_sha_async(task_id, download_result.commit_sha)
+            await set_resolved_commit_sha_async(task_id, download_result.commit_sha, worker_id=claim_token)
         except OwnershipLost:
             cleanup_download(download_result.temp_file)
             return None, None, None
@@ -516,6 +515,150 @@ async def _download_and_extract(
         return download_result, None, None
 
 
+async def _assess_task(task_id: str, claim_token: str | None) -> bool:
+    await _mark_running_owned(task_id, STAGE_ASSESSING, 90, claim_token)
+    assess_started = time.monotonic()
+    try:
+        await _ensure_owned(task_id, claim_token)
+        await asyncio.wait_for(
+            asyncio.to_thread(publish_for_attempt, task_id, claim_token, run_assessment),
+            timeout=settings.assess_timeout,
+        )
+        metrics_mod.observe(
+            "vibecheck_stage_duration_seconds",
+            time.monotonic() - assess_started,
+            {"stage": "assessing"},
+        )
+    except (OwnershipLost, ResultClaimLost):
+        raise OwnershipLost("result attempt fenced") from None
+    except TimeoutError:
+        await fail_or_retry_async(
+            task_id, ASSESSMENT_TIMEOUT,
+            get_error_message(ASSESSMENT_TIMEOUT),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
+    except AssessmentResultTooLargeError as e:
+        logger.error(
+            "Assessment result too large for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, ASSESSMENT_RESULT_TOO_LARGE,
+            get_error_message(ASSESSMENT_RESULT_TOO_LARGE),
+            failure_category="INTERNAL_PERMANENT",
+            worker_id=claim_token,
+        )
+        return False
+    except AssessmentInternalError as e:
+        logger.error(
+            "Assessment internal error for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, ASSESSMENT_INTERNAL_ERROR,
+            get_error_message(ASSESSMENT_INTERNAL_ERROR),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
+    except AssessmentPersistError as e:
+        logger.error(
+            "Assessment persistence failed for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, ASSESSMENT_PERSIST_FAILED,
+            get_error_message(ASSESSMENT_PERSIST_FAILED),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
+    except Exception as e:
+        logger.error(
+            "Assessment failed for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, ASSESSMENT_INTERNAL_ERROR,
+            get_error_message(ASSESSMENT_INTERNAL_ERROR),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
+    return True
+
+
+async def _repair_task(task_id: str, claim_token: str | None) -> bool:
+    await _mark_running_owned(task_id, STAGE_REPAIRING, 95, claim_token)
+    try:
+        await _ensure_owned(task_id, claim_token)
+        await asyncio.wait_for(
+            asyncio.to_thread(publish_for_attempt, task_id, claim_token, generate_and_save_repair_plan),
+            timeout=settings.repair_plan_timeout,
+        )
+    except (OwnershipLost, ResultClaimLost):
+        raise OwnershipLost("result attempt fenced") from None
+    except TimeoutError:
+        await fail_or_retry_async(
+            task_id, REPAIR_PLAN_TIMEOUT,
+            get_error_message(REPAIR_PLAN_TIMEOUT),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
+    except RepairPlanTooLargeError as e:
+        logger.error(
+            "Repair plan too large for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, REPAIR_PLAN_TOO_LARGE,
+            get_error_message(REPAIR_PLAN_TOO_LARGE),
+            failure_category="INTERNAL_PERMANENT",
+            worker_id=claim_token,
+        )
+        return False
+    except RepairPlanInternalError as e:
+        logger.error(
+            "Repair plan internal error for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, REPAIR_PLAN_INTERNAL_ERROR,
+            get_error_message(REPAIR_PLAN_INTERNAL_ERROR),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
+    except RepairPlanPersistError as e:
+        logger.error(
+            "Repair plan persistence failed for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, REPAIR_PLAN_PERSIST_FAILED,
+            get_error_message(REPAIR_PLAN_PERSIST_FAILED),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
+    except Exception as e:
+        logger.error(
+            "Repair plan failed for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, REPAIR_PLAN_INTERNAL_ERROR,
+            get_error_message(REPAIR_PLAN_INTERNAL_ERROR),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
+    return True
+
+
 async def _process_task(task_id: str, claim_token: str | None = None) -> None:
     """Process a single claimed task through the pipeline.
 
@@ -615,8 +758,8 @@ async def _process_task(task_id: str, claim_token: str | None = None) -> None:
         # --- Stage 4: Persist scan result ---
         try:
             await _ensure_owned(task_id, claim_token)
-            await asyncio.to_thread(save_scan_result, task_id, scan_result)
-        except OwnershipLost:
+            await asyncio.to_thread(publish_for_attempt, task_id, claim_token, save_scan_result, scan_result)
+        except (OwnershipLost, ResultClaimLost):
             return
         except ScanResultTooLargeError as e:
             logger.error(
@@ -680,77 +823,7 @@ async def _process_task(task_id: str, claim_token: str | None = None) -> None:
             return
         await _ensure_owned(task_id, claim_token)
 
-        # --- Stage 5: Assess ---
-        await _mark_running_owned(task_id, STAGE_ASSESSING, 90, claim_token)
-        assess_started = time.monotonic()
-        try:
-            await _ensure_owned(task_id, claim_token)
-            await asyncio.wait_for(
-                asyncio.to_thread(run_assessment, task_id),
-                timeout=settings.assess_timeout,
-            )
-            metrics_mod.observe(
-                "vibecheck_stage_duration_seconds",
-                time.monotonic() - assess_started,
-                {"stage": "assessing"},
-            )
-        except OwnershipLost:
-            return
-        except TimeoutError:
-            await fail_or_retry_async(
-                task_id, ASSESSMENT_TIMEOUT,
-                get_error_message(ASSESSMENT_TIMEOUT),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
-            return
-        except AssessmentResultTooLargeError as e:
-            logger.error(
-                "Assessment result too large for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, ASSESSMENT_RESULT_TOO_LARGE,
-                get_error_message(ASSESSMENT_RESULT_TOO_LARGE),
-                failure_category="INTERNAL_PERMANENT",
-                worker_id=claim_token,
-            )
-            return
-        except AssessmentInternalError as e:
-            logger.error(
-                "Assessment internal error for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, ASSESSMENT_INTERNAL_ERROR,
-                get_error_message(ASSESSMENT_INTERNAL_ERROR),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
-            return
-        except AssessmentPersistError as e:
-            logger.error(
-                "Assessment persistence failed for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, ASSESSMENT_PERSIST_FAILED,
-                get_error_message(ASSESSMENT_PERSIST_FAILED),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
-            return
-        except Exception as e:
-            logger.error(
-                "Assessment failed for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, ASSESSMENT_INTERNAL_ERROR,
-                get_error_message(ASSESSMENT_INTERNAL_ERROR),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
+        if not await _assess_task(task_id, claim_token):
             return
 
         if await _check_cancelled(task_id):
@@ -758,71 +831,7 @@ async def _process_task(task_id: str, claim_token: str | None = None) -> None:
             return
         await _ensure_owned(task_id, claim_token)
 
-        # --- Stage 6: Repair plan ---
-        await _mark_running_owned(task_id, STAGE_REPAIRING, 95, claim_token)
-        try:
-            await _ensure_owned(task_id, claim_token)
-            await asyncio.wait_for(
-                asyncio.to_thread(generate_and_save_repair_plan, task_id),
-                timeout=settings.repair_plan_timeout,
-            )
-        except OwnershipLost:
-            return
-        except TimeoutError:
-            await fail_or_retry_async(
-                task_id, REPAIR_PLAN_TIMEOUT,
-                get_error_message(REPAIR_PLAN_TIMEOUT),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
-            return
-        except RepairPlanTooLargeError as e:
-            logger.error(
-                "Repair plan too large for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, REPAIR_PLAN_TOO_LARGE,
-                get_error_message(REPAIR_PLAN_TOO_LARGE),
-                failure_category="INTERNAL_PERMANENT",
-                worker_id=claim_token,
-            )
-            return
-        except RepairPlanInternalError as e:
-            logger.error(
-                "Repair plan internal error for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, REPAIR_PLAN_INTERNAL_ERROR,
-                get_error_message(REPAIR_PLAN_INTERNAL_ERROR),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
-            return
-        except RepairPlanPersistError as e:
-            logger.error(
-                "Repair plan persistence failed for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, REPAIR_PLAN_PERSIST_FAILED,
-                get_error_message(REPAIR_PLAN_PERSIST_FAILED),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
-            return
-        except Exception as e:
-            logger.error(
-                "Repair plan failed for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, REPAIR_PLAN_INTERNAL_ERROR,
-                get_error_message(REPAIR_PLAN_INTERNAL_ERROR),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
+        if not await _repair_task(task_id, claim_token):
             return
 
         if await _check_cancelled(task_id):
@@ -836,8 +845,10 @@ async def _process_task(task_id: str, claim_token: str | None = None) -> None:
         try:
             await asyncio.wait_for(
                 asyncio.to_thread(
-                    generate_and_save_llm_analysis,
+                    publish_for_attempt,
                     task_id,
+                    claim_token,
+                    generate_and_save_llm_analysis,
                     user_llm_config,
                 ),
                 timeout=settings.llm_analysis_timeout,

@@ -1263,7 +1263,7 @@ def save_assessment_result(
 ) -> dict[str, Any]:
     """Persist an assessment result via SQLAlchemy result repository."""
     from app.core.config import settings
-    from app.services.result_repository import save_assessment_sync
+    from app.services.result_repository import ResultClaimLost, save_assessment_sync
 
     now = now_iso()
     if hasattr(source_scan_updated_at, "isoformat"):
@@ -1285,7 +1285,7 @@ def save_assessment_result(
             raise AssessmentResultTooLargeError(
                 "assessment_json exceeds assessment_max_json_bytes"
             )
-        save_assessment_sync(
+        return save_assessment_sync(
             task_id,
             {
                 "schema_version": safe_assessment["schema_version"],
@@ -1297,40 +1297,7 @@ def save_assessment_result(
                 "source_scan_updated_at": source_scan_updated_at,
             },
         )
-        # Align public JSON timestamps with authoritative DB values.
-        from app.db.database import _get_connection
-        conn = _get_connection()
-        try:
-            row = conn.execute(
-                "SELECT created_at, updated_at FROM assessment_results WHERE task_id = ?",
-                (task_id,),
-            ).fetchone()
-        finally:
-            conn.close()
-        if row is not None:
-            def _iso(v):
-                return v.isoformat() if hasattr(v, "isoformat") else str(v)
-            safe_assessment["created_at"] = _iso(row["created_at"])
-            safe_assessment["updated_at"] = _iso(row["updated_at"])
-            import asyncio as _aio
-            import json as _json
-
-            from app.db.models import AssessmentResultRow
-            from app.db.session import get_session_factory
-
-            async def _rewrite():
-                factory = get_session_factory()
-                async with factory() as session:
-                    rr = await session.get(AssessmentResultRow, task_id)
-                    if rr is not None:
-                        rr.assessment_json = _json.dumps(
-                            safe_assessment, ensure_ascii=False
-                        )
-                        await session.commit()
-
-            _aio.run(_rewrite())
-        return safe_assessment
-    except (AssessmentResultTooLargeError, AssessmentInternalError):
+    except (AssessmentResultTooLargeError, AssessmentInternalError, ResultClaimLost):
         raise
     except Exception:
         raise AssessmentPersistError("Failed to persist assessment result")

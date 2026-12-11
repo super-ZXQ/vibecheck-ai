@@ -44,6 +44,37 @@ function blockCard(page: Page, label: string) {
 }
 
 test.describe("Quality report available", () => {
+  test("shows precise source evidence and verified local repair instructions", async ({ page }) => {
+    const itemId = "source-assertion";
+    const sourceBlock = {
+      ...mockQualityReport.blocks.frontend_dead_code,
+      dimension: "source_quality",
+      label: "源码缺陷与可维护性",
+      items: [{
+        item_id: itemId,
+        rule_id: "PY_ASSERT_TUPLE",
+        title: "断言总是为真",
+        severity: "P2",
+        fixability: "diff_only",
+        details: { local_repair: "python_tuple_assertion" },
+        evidence: [{ file_path: "app/check.py", line_start: 2, detail: "断言总是为真" }],
+      }],
+      fixable_item_ids: [itemId],
+      manual_confirm_item_ids: [],
+    };
+    await mockAllResults(page, {
+      qualityReportBody: { ...mockQualityReport, blocks: { ...mockQualityReport.blocks, source_quality: sourceBlock } },
+    });
+    await openQualityTab(page);
+
+    const card = blockCard(page, "源码缺陷与可维护性");
+    await expect(card.getByText("断言总是为真", { exact: true })).toBeVisible();
+    await card.getByText("证据", { exact: true }).click();
+    await expect(card.getByText(/app\/check.py:2/)).toBeVisible();
+    await card.getByText("在本地预览修复补丁").click();
+    await expect(card.getByText(/python -m app\.quality\.fix_source/)).toBeVisible();
+  });
+
   test("includes the quality report in the downloaded JSON", async ({ page }) => {
     await mockAllResults(page, { qualityReportBody: mockQualityReport });
     await openQualityTab(page);

@@ -13,6 +13,7 @@ from app.quality.models import (
     DIMENSION_BACKEND_ROUTES,
     DIMENSION_FONT_LICENSE,
     DIMENSION_FRONTEND_DEAD_CODE,
+    DIMENSION_SOURCE_QUALITY,
     REASON_ANALYZER_ERROR,
     REASON_ANALYZER_TIMEOUT,
     REASON_ANALYZER_UNAVAILABLE,
@@ -47,7 +48,7 @@ def _run(root, **kwargs):
     )
 
 
-def test_all_four_dimensions_present_and_degradation_on_empty(tmp_path, captured):
+def test_all_dimensions_present_and_degradation_on_empty(tmp_path, captured):
     ok = _run(tmp_path)
     assert ok is True
 
@@ -58,6 +59,7 @@ def test_all_four_dimensions_present_and_degradation_on_empty(tmp_path, captured
         DIMENSION_FONT_LICENSE,
         DIMENSION_BACKEND_ROUTES,
         DIMENSION_BACKEND_COMMENTS,
+        DIMENSION_SOURCE_QUALITY,
     }
 
     frontend = data["blocks"][DIMENSION_FRONTEND_DEAD_CODE]
@@ -225,6 +227,7 @@ def test_enforce_limits_truncates_items_and_marks_block(tmp_path, captured, monk
         DIMENSION_FRONTEND_DEAD_CODE,
         DIMENSION_FONT_LICENSE,
         DIMENSION_BACKEND_COMMENTS,
+        DIMENSION_SOURCE_QUALITY,
     ):
         report.blocks[dim] = QualityBlock(
             dimension=dim,

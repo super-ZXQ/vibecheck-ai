@@ -54,6 +54,12 @@ const STATUS_ARIA: Record<ResultTabStatus, string> = {
   error: "结果加载失败",
 };
 
+const STATUS_BADGE: Record<ResultTabStatus, string> = {
+  available: " ✓",
+  unavailable: " −",
+  error: " !",
+};
+
 const TAB_LABELS: Record<TabKey, string> = {
   scan: "扫描结果",
   assessment: "安全评估",
@@ -165,6 +171,10 @@ export function ResultTabs({
   );
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [repairFocus, setRepairFocus] = useState<{ groupId: string } | null>(null);
+  const statuses = {
+    scan: scanResultStatus, assessment: assessmentStatus, repair: repairPlanStatus,
+    llm: llmAnalysisStatus, quality: qualityReportStatus,
+  };
 
   useEffect(() => {
     if (repairFocus) document.getElementById(`repair-group-${repairFocus.groupId}`)?.focus();
@@ -191,7 +201,7 @@ export function ResultTabs({
               id={tabId(key)}
               aria-selected={selected}
               aria-controls={panelId(key)}
-              aria-label={`${TAB_LABELS[key]}，${STATUS_ARIA[statusFor(key)]}`}
+              aria-label={`${TAB_LABELS[key]}，${STATUS_ARIA[statuses[key]]}`}
               tabIndex={selected ? 0 : -1}
               className={`tab ${selected ? "tab-active" : ""}`}
               onClick={() => selectTab(key)}
@@ -199,7 +209,7 @@ export function ResultTabs({
             >
               <span className="tab-icon">{TAB_ICONS[key]}</span>
               {TAB_LABELS[key]}
-              <span aria-hidden="true">{getStatusBadge(key)}</span>
+              <span aria-hidden="true">{STATUS_BADGE[statuses[key]]}</span>
             </button>
           );
         })}
@@ -306,20 +316,6 @@ export function ResultTabs({
     );
   }
 
-  function statusFor(key: TabKey): ResultTabStatus {
-    if (key === "scan") return scanResultStatus;
-    if (key === "assessment") return assessmentStatus;
-    if (key === "repair") return repairPlanStatus;
-    if (key === "llm") return llmAnalysisStatus;
-    return qualityReportStatus;
-  }
-
-  function getStatusBadge(key: TabKey): string {
-    const status = statusFor(key);
-    if (status === "available") return " ✓";
-    if (status === "unavailable") return " −";
-    return " !";
-  }
 }
 
 function tabId(key: TabKey): string {

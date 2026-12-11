@@ -13,19 +13,21 @@ from typing import Any
 
 from app.core.config import settings
 from app.core.scanner_version import SCANNER_VERSION
-from app.db.models import QualityCheckResultRow, TaskRow
+from app.db.models import QualityCheckResultRow
 from app.db.repositories import results as result_repo
-from app.db.repositories.tasks import STATUS_RUNNING
 from app.db.session import get_session_factory
 from app.quality.analyzers.comment_quality import analyze_backend_comments
 from app.quality.analyzers.font_audit import analyze_font_licenses
 from app.quality.analyzers.frontend_dead_code import analyze_frontend_dead_code
 from app.quality.analyzers.route_audit import analyze_backend_routes
+from app.quality.analyzers.source_quality import analyze_source_quality
 from app.quality.models import (
     DIMENSION_BACKEND_COMMENTS,
     DIMENSION_BACKEND_ROUTES,
     DIMENSION_FONT_LICENSE,
     DIMENSION_FRONTEND_DEAD_CODE,
+    DIMENSION_SOURCE_QUALITY,
+    DIMENSIONS,
     QUALITY_SCHEMA_VERSION,
     REASON_ANALYZER_ERROR,
     REASON_ANALYZER_TIMEOUT,
@@ -44,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 # Registry of implemented analyzers.
 _ANALYZERS: dict[str, Callable[..., QualityBlock]] = {
+    DIMENSION_SOURCE_QUALITY: analyze_source_quality,
     DIMENSION_FRONTEND_DEAD_CODE: analyze_frontend_dead_code,
     DIMENSION_FONT_LICENSE: analyze_font_licenses,
     DIMENSION_BACKEND_ROUTES: analyze_backend_routes,
@@ -134,22 +137,11 @@ async def _save_report(
     summary = report.summary()
     try:
         async with factory() as session:
-            if claim_token is not None:
-                # 与其他状态写入一致：锁定任务行并校验 claim token。
-                # reaper 抢走任务后 worker_id/状态会变化，本 worker 不得覆盖报告。
-                task_row = await session.get(
-                    TaskRow, task_id, with_for_update=True
-                )
-                if (
-                    task_row is None
-                    or task_row.worker_id != claim_token
-                    or task_row.status != STATUS_RUNNING
-                    or task_row.cancelled_at is not None
-                ):
-                    logger.warning(
-                        "quality report write fenced for task %s", task_id
-                    )
-                    return False
+            if claim_token is not None and not await result_repo.lock_result_claim(
+                session, task_id, claim_token
+            ):
+                logger.info("quality report write fenced for task %s", task_id)
+                return False
             row = await session.get(QualityCheckResultRow, task_id)
             if row is None:
                 row = QualityCheckResultRow(task_id=task_id)
@@ -201,18 +193,13 @@ async def run_quality_checks(
         )
     except TimeoutError:
         index = None
-        limitations.append("仓库索引超时，四类质量检查均未完成。")
+        limitations.append("仓库索引超时，质量检查均未完成。")
     except Exception:
         index = None
-        limitations.append("仓库索引失败，四类质量检查均未完成。")
+        limitations.append("仓库索引失败，质量检查均未完成。")
         logger.warning("quality repository index failed for task %s", task_id, exc_info=True)
 
-    for dimension in (
-        DIMENSION_FRONTEND_DEAD_CODE,
-        DIMENSION_FONT_LICENSE,
-        DIMENSION_BACKEND_ROUTES,
-        DIMENSION_BACKEND_COMMENTS,
-    ):
+    for dimension in DIMENSIONS:
         analyzer = _ANALYZERS.get(dimension)
         if analyzer is None:
             blocks[dimension] = _empty_block(

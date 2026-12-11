@@ -268,7 +268,12 @@ async def get_task_async(task_id: str) -> TaskRecord | None:
 
 
 async def claim_next_pending_async(worker_id: str) -> TaskRecord | None:
-    return await _with_session(task_repo.claim_next_pending, worker_id)
+    async with get_session_factory()() as session:
+        task = await task_repo.claim_next_pending(session, worker_id)
+        if task is not None and task.attempt_count > 1:
+            await result_repo.clear_attempt_results(session, task.id)
+        await session.commit()
+        return task
 
 
 async def mark_running_async(
@@ -367,8 +372,10 @@ async def has_claimable_pending_async() -> bool:
     return await _with_session(task_repo.has_claimable_pending)
 
 
-async def set_resolved_commit_sha_async(task_id: str, commit_sha: str | None) -> None:
-    await _with_session(task_repo.set_resolved_commit_sha, task_id, commit_sha)
+async def set_resolved_commit_sha_async(
+    task_id: str, commit_sha: str | None, *, worker_id: str | None = None
+) -> None:
+    await _with_session(task_repo.set_resolved_commit_sha, task_id, commit_sha, worker_id=worker_id)
 
 
 async def find_completed_by_repo_sha_async(

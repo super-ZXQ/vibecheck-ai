@@ -37,6 +37,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -44,6 +46,11 @@ jobs:
           python-version: "3.12"
           cache: "pip"
           cache-dependency-path: backend/requirements.txt
+
+      - name: Set up the TypeScript parser runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20.18.3
 
       - name: Install dependencies
         run: |
@@ -62,6 +69,14 @@ jobs:
       - name: Run mypy
         working-directory: backend
         run: mypy app
+
+      - name: Check source and architecture regressions
+        working-directory: backend
+        env:
+          VIBECHECK_BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          npm ci --prefix app/quality/analyzers/frontend_analyzer --omit=dev --ignore-scripts --no-audit --no-fund
+          python -m app.quality.maintainability "$VIBECHECK_BASE_REVISION"
 
       - name: Run pytest
         working-directory: backend

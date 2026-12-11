@@ -433,7 +433,7 @@ class TestRepairPersistence:
             raise RuntimeError("Simulated database failure")
 
         monkeypatch.setattr(
-            "app.services.repair_service._get_connection", _raise_db_error
+            "app.services.result_repository.save_repair_plan_sync", _raise_db_error
         )
         task_id = _make_task()
 

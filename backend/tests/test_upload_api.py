@@ -128,6 +128,27 @@ class TestUploadSuccess:
     """ZIP / tar.gz / folder uploads that run to completion."""
 
     @pytest.mark.asyncio
+    async def test_uploaded_source_defect_has_persisted_evidence_and_repair_status(self, client):
+        archive = make_zip([
+            ("demo/check.py", b'def check(order):\n    assert (order > 0, "Expected positive value")\n')
+        ])
+        response = client.post(
+            "/api/check/upload", files={"file": ("demo.zip", archive, "application/zip")}, data={"mode": "archive"},
+        )
+        assert response.status_code == 202
+        task_id = response.json()["task_id"]
+        await background_runner._process_task(task_id)
+
+        report = client.get(f"/api/check/{task_id}/quality-report")
+        assert report.status_code == 200
+        block = report.json()["blocks"]["source_quality"]
+        item, = block["items"]
+        assert item["rule_id"] == "PY_ASSERT_TUPLE"
+        assert item["item_id"] in block["fixable_item_ids"]
+        assert item["evidence"][0]["file_path"] == "demo/check.py"
+        assert item["evidence"][0]["line_start"] == 2
+
+    @pytest.mark.asyncio
     async def test_release_gate_for_fixed_dockerfile(self, client):
         command = b'USER 10001\nCMD ["node", "index.js"]\n'
         for dockerfile, expected_status in (

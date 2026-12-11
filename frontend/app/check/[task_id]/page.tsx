@@ -104,61 +104,7 @@ export default function CheckPage() {
 
   // --- Completed ---
   if (state === "completed") {
-    return (
-      <main className="container">
-        <div className="page-header-row">
-          <h1 className="page-title">检测结果</h1>
-          <div className="page-header-actions">
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() =>
-                exportReport(
-                  taskId,
-                  hook.scanResult,
-                  hook.assessment,
-                  hook.repairPlan,
-                  hook.llmAnalysis,
-                  hook.qualityReport,
-                )
-              }
-            >
-              导出报告
-            </button>
-            <Link href="/" className="btn btn-secondary">
-              返回首页
-            </Link>
-          </div>
-        </div>
-        {/* key={taskId} remounts the results view when navigating between
-            tasks, so per-task UI state (active tab, filters, page, expanded
-            rows) does not leak across scans. */}
-        <ResultTabs
-          key={taskId}
-          scanResult={hook.scanResult}
-          scanResultStatus={hook.scanResultStatus}
-          assessment={hook.assessment}
-          assessmentStatus={hook.assessmentStatus}
-          repairPlan={hook.repairPlan}
-          repairPlanStatus={hook.repairPlanStatus}
-          llmAnalysis={hook.llmAnalysis}
-          llmAnalysisStatus={hook.llmAnalysisStatus}
-          qualityReport={hook.qualityReport}
-          qualityReportStatus={hook.qualityReportStatus}
-          renderOverview={(openRepairGroup) => taskStatus && (
-            <>
-              <ReleaseReadiness
-                task={taskStatus}
-                assessment={hook.scanResult?.release_assessment}
-                repairPlan={hook.repairPlan}
-                openRepairGroup={openRepairGroup}
-              />
-              <ScoreSummary taskStatus={taskStatus} />
-            </>
-          )}
-        />
-      </main>
-    );
+    return <CompletedResults taskId={taskId} hook={hook} />;
   }
 
   // --- Failed ---
@@ -213,6 +159,71 @@ export default function CheckPage() {
       <div className="card">
         <span className="spinner" /> 初始化中...
       </div>
+    </main>
+  );
+}
+
+function CompletedResults({
+  taskId,
+  hook,
+}: {
+  taskId: string;
+  hook: ReturnType<typeof useCheckTask>;
+}) {
+  const { taskStatus } = hook;
+  return (
+    <main className="container">
+      <div className="page-header-row">
+        <h1 className="page-title">检测结果</h1>
+        <div className="page-header-actions">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() =>
+              exportReport(
+                taskId,
+                hook.scanResult,
+                hook.assessment,
+                hook.repairPlan,
+                hook.llmAnalysis,
+                hook.qualityReport,
+              )
+            }
+          >
+            导出报告
+          </button>
+          <Link href="/" className="btn btn-secondary">
+            返回首页
+          </Link>
+        </div>
+      </div>
+      {/* key={taskId} remounts the results view when navigating between
+          tasks, so per-task UI state (active tab, filters, page, expanded
+          rows) does not leak across scans. */}
+      <ResultTabs
+        key={taskId}
+        scanResult={hook.scanResult}
+        scanResultStatus={hook.scanResultStatus}
+        assessment={hook.assessment}
+        assessmentStatus={hook.assessmentStatus}
+        repairPlan={hook.repairPlan}
+        repairPlanStatus={hook.repairPlanStatus}
+        llmAnalysis={hook.llmAnalysis}
+        llmAnalysisStatus={hook.llmAnalysisStatus}
+        qualityReport={hook.qualityReport}
+        qualityReportStatus={hook.qualityReportStatus}
+        renderOverview={(openRepairGroup) => taskStatus && (
+          <>
+            <ReleaseReadiness
+              task={taskStatus}
+              assessment={hook.scanResult?.release_assessment}
+              repairPlan={hook.repairPlan}
+              openRepairGroup={openRepairGroup}
+            />
+            <ScoreSummary taskStatus={taskStatus} />
+          </>
+        )}
+      />
     </main>
   );
 }

@@ -2109,7 +2109,7 @@ def save_repair_result(
 ) -> dict:
     """Persist a repair plan to the repair_results table.
 
-    Uses a PostgreSQL upsert (INSERT ON CONFLICT DO UPDATE):
+    Persists one transaction with matching row and snapshot timestamps:
     - created_at is preserved on update (only set on first INSERT).
     - updated_at is always refreshed.
 
@@ -2135,65 +2135,25 @@ def save_repair_result(
         source_scan_updated_at = source_scan_updated_at.isoformat()
     if hasattr(source_assessment_updated_at, "isoformat"):
         source_assessment_updated_at = source_assessment_updated_at.isoformat()
-    conn = None
-    safe_plan = None
-    repair_json = None
-    _success = False
+    from app.services.result_repository import ResultClaimLost, save_repair_plan_sync
 
     try:
         init_db()
-        conn = _get_connection()
-
-        # Query existing created_at
-        existing = conn.execute(
-            "SELECT created_at FROM repair_results WHERE task_id = ?",
-            (task_id,),
-        ).fetchone()
-
-        if existing is not None:
-            created_at = existing["created_at"]
-            if hasattr(created_at, "isoformat"):
-                created_at = created_at.isoformat()
-        else:
-            created_at = now
-
-        # Explicit serialization — source fields from authoritative params
         safe_plan = serialize_repair_plan(
             task_id=task_id,
             repair_plan=repair_plan,
             source_scan_updated_at=source_scan_updated_at,
             source_assessment_updated_at=source_assessment_updated_at,
             source_assessment_policy_version=source_assessment_policy_version,
-            created_at=created_at,
+            created_at=now,
             updated_at=now,
         )
+        encoded = json.dumps(safe_plan, ensure_ascii=False, sort_keys=True)
+        if len(encoded.encode("utf-8")) > max(1, int(settings.repair_max_json_bytes)):
+            raise RepairPlanTooLargeError("repair_json exceeds repair_max_json_bytes")
 
-        repair_json = json.dumps(
-            safe_plan, ensure_ascii=False, sort_keys=True
-        )
-
-        # Check byte size limit
-        max_bytes = max(1, int(settings.repair_max_json_bytes))
-        if len(repair_json.encode("utf-8")) > max_bytes:
-            raise RepairPlanTooLargeError(
-                "repair_json exceeds repair_max_json_bytes"
-            )
-
-        from app.services import result_repository as _rr
-        from app.services.result_repository import save_repair_plan_sync
-
-        _groups_total = (
-            safe_plan.get("total_repair_groups")
-            or (safe_plan.get("summary") or {}).get("total_repair_groups", 0)
-        )
-        _groups_blocking = (
-            safe_plan.get("blocking_repair_groups")
-            or (safe_plan.get("summary") or {}).get("blocking_repair_groups", 0)
-        )
-        # Canonical DB column values (always int)
-        _groups_total = int(_groups_total or 0)
-        _groups_blocking = int(_groups_blocking or 0)
-        save_repair_plan_sync(
+        summary = safe_plan["summary"]
+        return save_repair_plan_sync(
             task_id,
             {
                 "schema_version": safe_plan["schema_version"],
@@ -2201,57 +2161,19 @@ def save_repair_result(
                 "repair_scope": safe_plan["repair_scope"],
                 "repair_json": safe_plan,
                 "plan_status": safe_plan["plan_status"],
-                "total_repair_groups": _groups_total,
-                "blocking_repair_groups": _groups_blocking,
+                "total_repair_groups": summary["total_repair_groups"],
+                "blocking_repair_groups": summary["blocking_repair_groups"],
                 "source_scan_updated_at": source_scan_updated_at,
                 "source_assessment_updated_at": source_assessment_updated_at,
                 "source_assessment_policy_version": source_assessment_policy_version,
-                "created_at": created_at,
                 "updated_at": now,
             },
         )
-        # Keep JSON timestamps identical to authoritative DB TIMESTAMPTZ values.
-        _conn = _get_connection()
-        try:
-            _row = _conn.execute(
-                "SELECT created_at, updated_at FROM repair_results WHERE task_id = ?",
-                (task_id,),
-            ).fetchone()
-        finally:
-            _conn.close()
-        if _row is not None:
-            safe_plan["created_at"] = _iso_ts(_row["created_at"])
-            safe_plan["updated_at"] = _iso_ts(_row["updated_at"])
-            import asyncio as _aio
-            import json as _json
-
-            from app.db.models import RepairResultRow
-            from app.db.session import get_session_factory
-
-            async def _rewrite():
-                factory = get_session_factory()
-                async with factory() as session:
-                    rr = await session.get(RepairResultRow, task_id)
-                    if rr is not None:
-                        rr.repair_json = _json.dumps(safe_plan, ensure_ascii=False)
-                        await session.commit()
-
-            _aio.run(_rewrite())
-        # Align public JSON timestamps with repository authoritative values.
-        persisted = _rr.get_repair_plan_sync(task_id)
-        if isinstance(persisted, dict):
-            for _k in ("created_at", "updated_at"):
-                if _k in persisted and persisted[_k] is not None:
-                    safe_plan[_k] = _iso_ts(persisted[_k])
-        _success = True
-    except (RepairPlanTooLargeError, RepairPlanInternalError):
+    except (RepairPlanTooLargeError, RepairPlanInternalError, ResultClaimLost):
         raise
     except Exception:
         raise RepairPlanPersistError("Failed to persist repair plan")
-    finally:
-        conn = None
 
-    return safe_plan
 
 
 def _validate_persisted_repair_plan(

@@ -37,17 +37,16 @@ completed/failed/cancelled/dead → ∅
 
 `claim_next_pending_async(worker_id)`:
 
-1. Open an `AsyncSession` transaction
-2. `SELECT` one claimable task — `status = pending`, `cancelled_at IS NULL`,
+1. Open an `AsyncSession` transaction and lock the shared running budget
+2. Count running tasks and return when the shared `MAX_RUNNING_TASKS` limit is reached
+3. `SELECT` one claimable task with `status = pending`, `cancelled_at IS NULL`, and
    `next_attempt_at` due — `ORDER BY next_attempt_at NULLS FIRST, created_at`
    with `FOR UPDATE SKIP LOCKED LIMIT 1`
-3. Guarded `UPDATE` to `running` with `worker_id`, `lease_expires_at`,
+4. Guarded `UPDATE` to `running` with `worker_id`, `lease_expires_at`,
    `last_heartbeat_at`, `attempt_count + 1`, `next_attempt_at = NULL`
-4. Return the task only if `rowcount == 1`
+5. Clear any report snapshots from the previous attempt and commit the claim
 
-Two concurrent dispatchers cannot claim the same task. `SKIP LOCKED` is applied
-only when the dialect is PostgreSQL, so tests on other backends still claim
-with plain `FOR UPDATE`.
+PostgreSQL enforces both unique claims and the shared limit across dispatcher processes.
 
 ## Lease, heartbeat, recovery
 
@@ -56,8 +55,9 @@ with plain `FOR UPDATE`.
   `RETRY_MAX_SECONDS`, `MAX_RUNNING_TASKS`
 - Times stored as `TIMESTAMPTZ` (timezone-aware UTC in Python)
 - Workers `await touch_heartbeat_async()` to extend `lease_expires_at`; the
-  update only matches rows still `running`, `cancelled_at IS NULL` and owned by
-  that `worker_id`, so a fenced-out worker cannot keep a task alive
+  update requires a running task, an unexpired lease and the current `worker_id`
+- A report can be published only while the same attempt holds the task lock
+  and has a valid lease. The result and its timestamps commit together.
 - Startup and the runtime reaper call `recover_expired_tasks_async()` (never
   force-fails pending tasks):
   - lease not expired → leave `running`

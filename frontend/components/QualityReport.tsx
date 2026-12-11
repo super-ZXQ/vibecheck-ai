@@ -12,6 +12,7 @@ import {
 } from "@/lib/quality-report.mjs";
 
 const BLOCK_ORDER = [
+  "source_quality",
   "frontend_dead_code",
   "font_license_compliance",
   "backend_route_audit",
@@ -152,6 +153,14 @@ function QualityBlockCard({ block }: { block: QualityBlock }) {
         <div className="empty-state">{emptyMessage(block)}</div>
       ) : (
         <>
+          {fixable.some((item) => item.details?.local_repair === "python_tuple_assertion") && (
+            <details style={{ marginTop: "8px" }}>
+              <summary>在本地预览修复补丁</summary>
+              <p>在 VibeCheck 的 backend 目录运行以下命令，把路径换成报告中指出的源文件。</p>
+              <pre><code>python -m app.quality.fix_source /path/to/file.py</code></pre>
+              <p>核对补丁后加上 <code>--apply</code> 写入文件。写入前会重新验证修复。</p>
+            </details>
+          )}
           {fixable.length > 0 && (
             <QualityItemList title="可修复项" group="fixable" items={fixable} />
           )}
@@ -245,6 +254,7 @@ function QualityItemList({
                       {evidence.file_path
                         ? `${evidence.file_path}${evidence.line_start ? `:${evidence.line_start}` : ""}`
                         : evidence.detail}
+                      {evidence.file_path && evidence.detail && ` · ${evidence.detail}`}
                       {evidence.snippet ? ` — ${evidence.snippet}` : ""}
                     </li>
                   ))}

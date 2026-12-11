@@ -7,6 +7,7 @@ from app.quality.models import (
     DIMENSION_BACKEND_ROUTES,
     DIMENSION_FONT_LICENSE,
     DIMENSION_FRONTEND_DEAD_CODE,
+    DIMENSION_SOURCE_QUALITY,
     FIXABILITY_AUTO,
     FIXABILITY_REPORT,
     REASON_ANALYZER_PENDING,
@@ -69,6 +70,7 @@ def test_degraded_block_requires_reason_code():
 
 def test_dict_serialization_masks_secrets_in_text_and_evidence():
     item = _item(
+        conclusion='password = "s3cur3P@ssw0rd123!"',
         title='password = "s3cur3P@ssw0rd123!"',
         suggestion='password = "s3cur3P@ssw0rd123!"',
         evidence=[
@@ -92,6 +94,10 @@ def test_report_summary_and_overall_status_are_explicit():
         generated_at="2026-01-01T00:00:00+00:00",
         scanner_version="v1",
         blocks={
+            DIMENSION_SOURCE_QUALITY: QualityBlock(
+                dimension=DIMENSION_SOURCE_QUALITY,
+                status=STATUS_COMPLETED,
+            ),
             DIMENSION_BACKEND_ROUTES: QualityBlock(
                 dimension=DIMENSION_BACKEND_ROUTES,
                 status=STATUS_COMPLETED,

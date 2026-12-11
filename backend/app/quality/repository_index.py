@@ -8,6 +8,7 @@ excluded from this round because only the route analyzer consumes the index.
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -67,22 +68,22 @@ class RepositoryIndex:
     def _build(self) -> None:
         for dirpath, dirnames, filenames in os.walk(self.root):
             dirnames[:] = sorted(
-                d for d in dirnames if d not in self._ignored_dirs
+                d for d in dirnames if d not in self._ignored_dirs and not (Path(dirpath) / d).is_symlink()
             )
             for name in sorted(filenames):
                 absolute = Path(dirpath) / name
                 try:
-                    stat = absolute.stat()
+                    metadata = absolute.lstat()
                 except OSError:
                     continue
-                if not absolute.is_file():
+                if not stat.S_ISREG(metadata.st_mode):
                     continue
                 rel = os.path.relpath(absolute, self.root).replace(os.sep, "/")
                 suffix = absolute.suffix.lower()
                 self.files.append(
                     RepoFile(
                         rel_path=rel,
-                        size=stat.st_size,
+                        size=metadata.st_size,
                         suffix=suffix,
                         language=_LANGUAGE_BY_SUFFIX.get(suffix, "other"),
                     )
@@ -115,9 +116,12 @@ class RepositoryIndex:
         except ValueError:
             return None
         try:
-            if absolute.stat().st_size > max_bytes:
+            info = absolute.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
                 return None
-            return absolute.read_bytes()
+            with absolute.open("rb") as stream:
+                value = stream.read(max_bytes + 1)
+            return value if len(value) <= max_bytes else None
         except OSError:
             return None
 
