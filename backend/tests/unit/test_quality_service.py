@@ -264,13 +264,11 @@ def test_frontend_analyzer_node_missing_does_not_affect_other_blocks(
     assert data["blocks"][DIMENSION_FONT_LICENSE]["status"] != STATUS_NOT_COMPLETED
 
 
-def test_frontend_analyzer_golden_sample():
+def test_frontend_analyzer_golden_sample(tmp_path):
     import shutil
-    from pathlib import Path
 
     from app.quality.analyzers import frontend_dead_code
 
-    repo_root = Path(__file__).resolve().parents[3]
     if not frontend_dead_code._SCRIPT.exists() or not frontend_dead_code._REQUIRED_MODULE.exists():
         pytest.skip("frontend analyzer Node dependencies are not installed")
     if shutil.which(settings.frontend_analyzer_node_bin) is None:
@@ -278,20 +276,26 @@ def test_frontend_analyzer_golden_sample():
 
     from app.quality.repository_index import RepositoryIndex
 
-    block = frontend_dead_code.analyze_frontend_dead_code(RepositoryIndex(repo_root))
+    files = {
+        "package.json": '{"dependencies":{"next":"16.5.1"}}',
+        "app/page.tsx": 'export default function Page() { return <div className="used" />; }',
+        "app/globals.css": ".used { color: blue; } .unused-class { color: red; }",
+        "lib/helpers.ts": "export function unusedHelper() { return 1; }",
+        ".next/chunk.js": "export const active = 1;",
+        ".next/styles.css": ".used { color: blue; }",
+    }
+    for relative, contents in files.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents, encoding="utf-8")
+
+    block = frontend_dead_code.analyze_frontend_dead_code(RepositoryIndex(tmp_path))
     data = block.to_dict()
     assert data["status"] == "completed"
-    assert data["conclusion"]["counts"]["zero_call_functions"] == 2
-    assert data["conclusion"]["counts"]["css_classes"] == 4
+    assert data["conclusion"]["counts"]["zero_call_functions"] == 1
+    assert data["conclusion"]["counts"]["css_classes"] == 1
     names = {item["details"]["name"] for item in data["items"]}
-    assert names == {
-        "mockSubmitError",
-        "mockTaskStatusNetworkError",
-        "card-hover",
-        "history-status-completed",
-        "focus-visible",
-        "visually-hidden",
-    }
+    assert names == {"unusedHelper", "unused-class"}
     assert all(item["confidence"] == "high" for item in data["items"])
 
 
@@ -299,8 +303,7 @@ def test_frontend_analyzer_stderr_not_exposed(tmp_path, monkeypatch, caplog):
     from app.quality.analyzers import frontend_dead_code
     from app.quality.repository_index import RepositoryIndex
 
-    # 分析器依赖目录被 .gitignore 排除，CI 未安装：显式注入存在性，
-    # 使用例只验证 stderr 脱敏，不受运行环境是否装了 Node 依赖影响。
+    # 模拟分析器可用，避免 stderr 脱敏测试依赖本地安装的 Node 模块。
     analyzer_module = tmp_path / "ts-morph"
     analyzer_module.mkdir()
     monkeypatch.setattr(frontend_dead_code, "_REQUIRED_MODULE", analyzer_module)

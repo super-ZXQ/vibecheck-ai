@@ -76,6 +76,7 @@ jobs:
           VIBECHECK_BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           npm ci --prefix app/quality/analyzers/frontend_analyzer --omit=dev --ignore-scripts --no-audit --no-fund
+          npm test --prefix app/quality/analyzers/frontend_analyzer
           python -m app.quality.maintainability "$VIBECHECK_BASE_REVISION"
 
       - name: Run pytest

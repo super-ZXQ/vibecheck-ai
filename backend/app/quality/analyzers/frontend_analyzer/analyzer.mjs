@@ -185,51 +185,56 @@ function collectNextEntries(frontendRoot, stats = null) {
   return entries;
 }
 
-function buildOutputState(frontendRoot) {
+function inspectBuildOutput(frontendRoot) {
   const dirs = [".next", "dist", "build", "out"]
     .map((name) => path.join(frontendRoot, name))
     .filter((dir) => {
       try {
-        return fs.statSync(dir).isDirectory();
+        return fs.lstatSync(dir).isDirectory();
       } catch {
         return false;
       }
     });
-  const minifiedCss = [];
-  for (const dir of dirs) {
-    const cssFiles = listFiles(dir, [".css"], 400);
-    for (const file of cssFiles.slice(0, 10)) minifiedCss.push(file);
-  }
-  return {
-    available: dirs.length > 0,
-    directories: dirs.map((dir) => path.basename(dir)),
-    minified_css_files: minifiedCss.length,
-  };
-}
-
-function buildSearchText(frontendRoot) {
-  const dirs = [".next", "dist", "build", "out"]
-    .map((name) => path.join(frontendRoot, name))
-    .filter((dir) => {
-      try {
-        return fs.statSync(dir).isDirectory();
-      } catch {
-        return false;
-      }
-    });
-  let total = 0;
-  const chunks = [];
-  for (const dir of dirs) {
-    const files = listFiles(dir, [".js", ".mjs", ".css"], 2000);
+  const stats = { truncated: false };
+  const scripts = [];
+  const classes = new Set();
+  let cssFiles = 0;
+  let bytes = 0;
+  scan: for (const dir of dirs) {
+    const files = listFiles(dir, [".js", ".mjs", ".css"], 2000, stats);
     for (const file of files) {
       const text = readText(file, 1024 * 1024);
-      if (!text) continue;
-      total += Buffer.byteLength(text);
-      if (total > MAX_BUILD_BYTES) return { text: chunks.join("\n"), truncated: true };
-      chunks.push(text);
+      if (text === null) {
+        stats.truncated = true;
+        continue;
+      }
+      if (!text.trim()) continue;
+      bytes += Buffer.byteLength(text);
+      if (bytes > MAX_BUILD_BYTES) {
+        stats.truncated = true;
+        break scan;
+      }
+      if (path.extname(file).toLowerCase() === ".css") {
+        cssFiles += 1;
+        for (const match of text.matchAll(/\.(-?[A-Za-z_][A-Za-z0-9_-]*)/g)) {
+          classes.add(match[1]);
+        }
+      } else {
+        scripts.push(text);
+      }
     }
   }
-  return { text: chunks.join("\n"), truncated: false };
+  return {
+    metadata: {
+      available: scripts.length > 0 || cssFiles > 0,
+      directories: dirs.map((dir) => path.basename(dir)),
+      script_files: scripts.length,
+      minified_css_files: cssFiles,
+    },
+    classes,
+    scriptText: scripts.join("\n"),
+    truncated: stats.truncated,
+  };
 }
 
 function createProject(frontendRoot, stats = null) {
@@ -414,13 +419,9 @@ function containsIdentifier(text, name) {
   return new RegExp(`(^|[^A-Za-z0-9_$])${escaped}([^A-Za-z0-9_$]|$)`).test(text);
 }
 
-function collectFunctions(project, repoRoot, frontendRoot, usage, entries, buildAvailable) {
+function collectFunctions(repoRoot, frontendRoot, usage, entries, buildAvailable, buildText) {
   const findings = [];
   const entryPaths = new Set(entries.map((file) => file.getFilePath?.() ?? file));
-  const buildScan = buildAvailable
-    ? buildSearchText(frontendRoot)
-    : { text: "", truncated: false };
-  const buildText = buildScan.text;
   for (const file of usage.files) {
     const rel = relative(frontendRoot, file.getFilePath());
     if (TEST_FILE_RE.test(rel)) continue;
@@ -528,7 +529,7 @@ function collectFunctions(project, repoRoot, frontendRoot, usage, entries, build
       }
     }
   }
-  return { findings, build_truncated: buildScan.truncated };
+  return findings;
 }
 
 function classTokensFromText(text) {
@@ -719,34 +720,6 @@ function matchesFamily(className, prefixes) {
   return false;
 }
 
-function collectMinifiedClasses(frontendRoot) {
-  const classes = new Set();
-  const dirs = [".next", "dist", "build", "out"]
-    .map((name) => path.join(frontendRoot, name))
-    .filter((dir) => {
-      try {
-        return fs.statSync(dir).isDirectory();
-      } catch {
-        return false;
-      }
-    });
-  if (!dirs.length) return classes;
-  let total = 0;
-  for (const dir of dirs) {
-    const files = listFiles(dir, [".css"], 400).slice(0, 10);
-    for (const file of files) {
-      const text = readText(file, 1024 * 1024);
-      if (!text) continue;
-      total += Buffer.byteLength(text);
-      if (total > 4 * 1024 * 1024) return classes;
-      for (const match of text.matchAll(/\.(-?[A-Za-z_][A-Za-z0-9_-]*)/g)) {
-        classes.add(match[1]);
-      }
-    }
-  }
-  return classes;
-}
-
 function collectCssFindings(
   repoRoot,
   frontendRoot,
@@ -798,7 +771,7 @@ function collectCssFindings(
             file: rel,
             line: rule.source?.start?.line ?? 1,
             confidence: buildAvailable ? "high" : "medium",
-            minified_css_checked: minifiedClasses.size > 0,
+            minified_css_checked: buildAvailable,
             present_in_minified_css: minifiedClasses.has(className),
             reason: buildAvailable
               ? "zero references and build output is available"
@@ -837,6 +810,39 @@ function collectPublicAssets(frontendRoot, project) {
   return { count: assets.length, referenced };
 }
 
+function coverageSummary(omittedItems, enumerationTruncated, missingBuild, buildTruncated) {
+  const truncated = omittedItems > 0 || enumerationTruncated;
+  const partial = truncated || missingBuild || buildTruncated;
+  const limitations = [];
+  if (missingBuild) {
+    limitations.push("构建产物缺失或不完整，相关发现采用中低置信度。");
+  }
+  if (omittedItems > 0) {
+    limitations.push(`分析结果超过输出上限，已省略 ${omittedItems} 条。`);
+  }
+  if (enumerationTruncated) {
+    limitations.push("源文件枚举达到上限，部分文件未分析（省略数量未知）。");
+  }
+  if (buildTruncated) {
+    limitations.push("构建产物扫描达到容量上限或部分文件无法读取。");
+  }
+
+  let message = "前端死代码静态分析完成。";
+  if (omittedItems > 0) {
+    message = `分析结果超出容量上限，已省略 ${omittedItems} 条。`;
+  } else if (enumerationTruncated) {
+    message = "源文件数量超过枚举上限，部分文件未分析（省略数量未知）。";
+  } else if (partial) {
+    message = "部分输入缺失或达到上限，结果可能不完整。";
+  }
+  return {
+    status: partial ? "partial" : "completed",
+    reason_code: truncated ? "RESULT_TRUNCATED" : partial ? "PARTIAL_ENUMERATION" : null,
+    message,
+    limitations,
+  };
+}
+
 function main() {
   const repoRoot = path.resolve(process.argv[2] ?? ".");
   const frontendRoot = findFrontendRoot(repoRoot);
@@ -851,7 +857,9 @@ function main() {
   }
   const scanStats = { truncated: false };
   const entries = collectNextEntries(frontendRoot, scanStats);
-  const build = buildOutputState(frontendRoot);
+  const build = inspectBuildOutput(frontendRoot);
+  const scriptEvidenceComplete = build.metadata.script_files > 0 && !build.truncated;
+  const cssEvidenceComplete = build.metadata.minified_css_files > 0 && !build.truncated;
   let project;
   try {
     project = createProject(frontendRoot, scanStats);
@@ -867,79 +875,47 @@ function main() {
     return;
   }
   const usage = collectUsage(project);
-  const functionScan = collectFunctions(
-    project,
+  const functions = collectFunctions(
     repoRoot,
     frontendRoot,
     usage,
     entries,
-    build.available,
+    scriptEvidenceComplete,
+    build.scriptText,
   );
   const usedClasses = collectClassUsage(project);
-  const minifiedClasses = collectMinifiedClasses(frontendRoot);
   const css = collectCssFindings(
     repoRoot,
     frontendRoot,
     usedClasses,
-    build.available,
-    minifiedClasses,
+    cssEvidenceComplete,
+    build.classes,
   );
-  const allItems = [...functionScan.findings, ...css].sort((a, b) =>
+  const allItems = [...functions, ...css].sort((a, b) =>
     a.file === b.file ? a.line - b.line : a.file.localeCompare(b.file),
   );
   const items = allItems.slice(0, MAX_FINDINGS);
   const omittedItems = Math.max(0, allItems.length - items.length);
-  const outputTruncated = omittedItems > 0;
   const enumerationTruncated = scanStats.truncated;
-  const degraded = !build.available || enumerationTruncated || functionScan.build_truncated;
-  const limitations = [];
-  if (!build.available) {
-    limitations.push("构建产物缺失，前端死代码最高只能给出中等置信度。");
-  }
-  if (outputTruncated) {
-    limitations.push(`分析结果超过输出上限，已省略 ${omittedItems} 条。`);
-  }
-  if (enumerationTruncated) {
-    limitations.push("源文件枚举达到上限，部分文件未分析（省略数量未知）。");
-  }
-  if (functionScan.build_truncated) {
-    limitations.push("构建产物扫描达到字节上限，部分产物未参与比对。");
-  }
-  const truncated = outputTruncated || enumerationTruncated;
-  let status = truncated || degraded ? "partial" : "completed";
-  let reasonCode = truncated
-    ? "RESULT_TRUNCATED"
-    : degraded
-      ? "PARTIAL_ENUMERATION"
-      : null;
-  let message = "前端死代码静态分析完成。";
-  if (outputTruncated) {
-    message = `分析结果超出容量上限，已省略 ${omittedItems} 条。`;
-  } else if (enumerationTruncated) {
-    message = "源文件数量超过枚举上限，部分文件未分析（省略数量未知）。";
-  } else if (degraded) {
-    message = "部分输入缺失或达到上限，结果可能不完整。";
-  }
+  const missingBuild = !build.metadata.available ||
+    (functions.length > 0 && !scriptEvidenceComplete) || (css.length > 0 && !cssEvidenceComplete);
   jsonOut({
-    status,
-    reason_code: reasonCode,
-    message,
+    ...coverageSummary(omittedItems, enumerationTruncated, missingBuild, build.truncated),
     frontend_root: path.relative(repoRoot, frontendRoot).split(path.sep).join("/") || ".",
-    build_output: build,
+    build_output: build.metadata,
     next_entries: entries.map((file) => relative(repoRoot, file)),
     public_assets: collectPublicAssets(frontendRoot, project),
     counts: {
       source_files: usage.files.length,
       next_entries: entries.length,
-      zero_call_functions: functionScan.findings.length,
+      zero_call_functions: functions.length,
       css_classes: css.length,
       used_class_tokens: usedClasses.used.size,
       family_prefixes: usedClasses.familyPrefixes.size,
-      minified_css_classes: minifiedClasses.size,
+      minified_css_classes: build.classes.size,
       omitted_items: omittedItems,
       omitted_source_files: scanStats.truncated ? null : 0,
     },
-    limitations,
     items,
   });
 }
