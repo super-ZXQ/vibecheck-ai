@@ -17,6 +17,7 @@ from app.core.error_codes import DEAD_TASK
 from app.db import database
 from app.services import task_manager
 from app.services.task_manager import utc_now
+from tests.conftest import save_empty_scan_for_task
 
 
 @pytest.fixture
@@ -334,6 +335,7 @@ class TestCancelAndDedupBasics:
             "https://github.com/u/dedup", "u", "dedup"
         )
         task_manager.claim_next_pending("wd")
+        save_empty_scan_for_task(source.id, 3)
         task_manager.mark_completed(source.id, 3, 200, "dedup")
         task_manager.set_resolved_commit_sha(source.id, "a" * 40)
 

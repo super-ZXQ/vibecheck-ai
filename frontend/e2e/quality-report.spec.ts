@@ -10,6 +10,8 @@
  * - keep-alive panels preserve per-tab UI state across tab switches
  */
 
+import { readFile } from "node:fs/promises";
+
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
 
@@ -42,6 +44,19 @@ function blockCard(page: Page, label: string) {
 }
 
 test.describe("Quality report available", () => {
+  test("includes the quality report in the downloaded JSON", async ({ page }) => {
+    await mockAllResults(page, { qualityReportBody: mockQualityReport });
+    await openQualityTab(page);
+
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByRole("button", { name: "导出报告" }).click();
+    const download = await downloadPromise;
+    const report = JSON.parse(await readFile(await download.path(), "utf8"));
+
+    expect(report.task_id).toBe(TEST_TASK_ID);
+    expect(report.quality_report).toEqual(mockQualityReport);
+  });
+
   test("renders four statuses, nested counts, and backend grouping", async ({
     page,
   }) => {

@@ -30,6 +30,7 @@ from app.core.security_headers import SecurityHeadersMiddleware
 from app.db.database import init_db_async
 from app.db.session import check_database_ready, dispose_engine
 from app.services import metrics as metrics_mod
+from app.services.cleanup_service import cleanup_expired_tasks_async, cleanup_stale_temp_files_async
 
 logger = logging.getLogger(__name__)
 APP_VERSION = "0.2.0"
@@ -59,15 +60,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     except Exception as e:
         logger.error("Lease recovery failed: %s", type(e).__name__)
 
-    # Cleanup helpers are sync wrappers; run them without touching the
-    # request-loop SQLAlchemy engine (they use _run_sync internally).
     try:
-        import asyncio as _aio
-
-        from app.services.cleanup_service import cleanup_expired_tasks, cleanup_residual_temp_files
-
-        await _aio.to_thread(cleanup_residual_temp_files)
-        await _aio.to_thread(cleanup_expired_tasks)
+        await cleanup_stale_temp_files_async()
+        await cleanup_expired_tasks_async()
     except Exception as e:
         logger.error("Startup cleanup failed: %s", type(e).__name__)
 

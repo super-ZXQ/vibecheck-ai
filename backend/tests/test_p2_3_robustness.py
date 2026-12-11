@@ -6,8 +6,10 @@
 3. 状态机验证：非法状态转换被拒绝
 """
 
+import asyncio
 import os
 import time
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,6 +22,8 @@ from app.core.error_codes import (
     SCAN_TIMEOUT,
 )
 from app.db import database
+from app.db.models import TaskRow
+from app.db.session import session_scope
 from app.services import background_runner, task_manager
 from app.services.cleanup_service import (
     cleanup_expired_tasks,
@@ -33,7 +37,9 @@ from app.services.task_manager import (
     STATUS_RUNNING,
     IllegalStateTransitionError,
     _validate_transition,
+    utc_now,
 )
+from app.services.upload_service import LOCAL_UPLOAD_PREFIX, upload_source_dir
 
 # ---------------------------------------------------------------------------
 # --- Fixtures ---
@@ -350,6 +356,42 @@ class TestCleanupExpiredTasks:
         finally:
             conn.close()
         assert row is None
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_cleans_expired_tasks_while_idle(test_db, monkeypatch):
+    monkeypatch.setattr("app.core.config.settings.report_ttl_hours", 72)
+    monkeypatch.setattr(background_runner, "_MAINTENANCE_INTERVAL_SECONDS", 0.01)
+    task = await task_manager.create_task_async("https://github.com/test/expired", "test", "expired")
+    await task_manager.mark_completed_async(task.id, 0, 0, "expired")
+    async with session_scope() as session:
+        row = await session.get(TaskRow, task.id)
+        row.completed_at = utc_now() - timedelta(hours=73)
+
+    await background_runner.start_dispatcher()
+    try:
+        async with asyncio.timeout(2):
+            while await task_manager.get_task_async(task.id) is not None:
+                await asyncio.sleep(0.02)
+    finally:
+        await background_runner.stop_dispatcher()
+
+
+@pytest.mark.asyncio
+async def test_stale_temp_cleanup_keeps_pending_upload_source(test_db):
+    from app.services.cleanup_service import cleanup_stale_temp_files_async
+
+    task = await task_manager.admit_upload_task_async(f"{LOCAL_UPLOAD_PREFIX}sample", "local", "sample")
+    active = upload_source_dir(task.id)
+    stale = active.with_name("upload-orphan")
+    for path in (active, stale):
+        path.mkdir(parents=True, exist_ok=True)
+        old = time.time() - 7200
+        os.utime(path, (old, old))
+
+    assert await cleanup_stale_temp_files_async() == 1
+    assert active.is_dir()
+    assert not stale.exists()
 
 
 class TestMaybeTriggerCleanup:

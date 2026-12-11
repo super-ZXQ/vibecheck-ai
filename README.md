@@ -128,14 +128,25 @@ Next.js 开发服务器。
 ```bash
 # 1. 复制并检查公开地址、CORS 与 Host 白名单
 cp production.env.example production.env
+# 编辑 production.env，替换 PostgreSQL 占位密码
 
-# 2. 构建并启动生产栈
+# 2. 启动 PostgreSQL，等待数据库就绪
 docker compose \
   --env-file production.env \
   -f docker-compose.production.yml \
-  up --build -d
+  up -d --wait postgres
 
-# 3. 验证就绪状态
+# 3. 首次部署和升级时先运行迁移
+docker compose \
+  --env-file production.env \
+  -f docker-compose.production.yml \
+  run --build --rm backend alembic upgrade head
+
+# 4. 启动并验证前后端服务
+docker compose \
+  --env-file production.env \
+  -f docker-compose.production.yml \
+  up --build -d --wait backend frontend
 curl http://localhost:8000/api/ready
 curl http://localhost:3000/health
 ```
@@ -197,10 +208,12 @@ HSTS；本机 HTTP 验收仅用于确认响应头存在，不能替代真实 TLS
 | 请求头 | 说明 |
 | --- | --- |
 | `X-LLM-API-KEY` | 用户自己的 LLM API Key（≤ 1000 字符） |
-| `X-LLM-BASE-URL` | OpenAI 兼容端点地址（必须为 http(s)，禁止内嵌凭据，≤ 500 字符） |
+| `X-LLM-BASE-URL` | 公网 HTTPS 的 OpenAI 兼容端点地址（禁止内嵌凭据，≤ 500 字符） |
 | `X-LLM-MODEL` | 模型名称（≤ 200 字符） |
 
 安全约束：凭据仅存于服务端进程内存（TTL 4 小时兜底），不落库、不写日志、不返回；任务完成或失败后立即释放。API Key / Base URL / 模型三者都填才会覆盖服务端配置（此时即使服务端未启用 LLM 也会使用用户凭据生成 AI 分析）；只填一部分则忽略并回退服务端配置或模板。
+
+使用个人模型配置提交的任务会重新检测，个人模型生成的结果不会供其他任务复用。自定义端点只连接已验证的公网地址，服务端不会跟随其 HTTP 重定向。
 
 ### 任务归属（可选请求头）
 

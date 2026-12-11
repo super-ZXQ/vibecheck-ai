@@ -82,6 +82,11 @@ from app.services.assessment_service import (
     AssessmentResultTooLargeError,
     run_assessment,
 )
+from app.services.cleanup_service import (
+    TEMP_ARTIFACT_PREFIXES,
+    cleanup_expired_tasks_async,
+    cleanup_stale_temp_files_async,
+)
 from app.services.llm_service import generate_and_save_llm_analysis
 from app.services.llm_user_config import get_user_config, pop_user_config
 from app.services.quality_service import run_quality_checks
@@ -143,9 +148,9 @@ _background_tasks: set[asyncio.Task] = set()
 _stopping = False
 _worker_id: str | None = None
 _cancel_events: dict[str, asyncio.Event] = {}
+_MAINTENANCE_INTERVAL_SECONDS = 300
 
 # Task-dir name prefixes VibeCheck is allowed to delete under settings.tmp_dir.
-_ALLOWED_TASK_DIR_PREFIXES = ("task-", "upload-", "download-", "extract-")
 
 
 class OwnershipLost(Exception):
@@ -266,9 +271,8 @@ def _cleanup_task_dir(task_id: str, path: str | Path | None) -> bool:
             metrics_mod.inc_counter("vibecheck_cleanup_failures_total")
             return False
         name = rel.parts[0] if rel.parts else target.name
-        allowed_name = any(name.startswith(p) for p in _ALLOWED_TASK_DIR_PREFIXES) or any(
-            any(part.startswith(p) for p in _ALLOWED_TASK_DIR_PREFIXES)
-            for part in rel.parts
+        allowed_name = name.startswith(TEMP_ARTIFACT_PREFIXES) or any(
+            part.startswith(TEMP_ARTIFACT_PREFIXES) for part in rel.parts
         )
         if not allowed_name:
             logger.error("Refusing to clean non-VibeCheck temp directory")
@@ -285,6 +289,16 @@ def _cleanup_task_dir(task_id: str, path: str | Path | None) -> bool:
         logger.error("Failed to clean temp dir for task")
         metrics_mod.inc_counter("vibecheck_cleanup_failures_total")
         return False
+
+
+async def cleanup_terminal_task_resources(task_id: str, *, is_upload: bool) -> bool:
+    """Release credentials and source files after a terminal transition."""
+    pop_user_config(task_id)
+    if not is_upload:
+        return True
+    return await asyncio.shield(
+        asyncio.to_thread(_cleanup_task_dir, task_id, upload_source_dir(task_id))
+    )
 
 
 async def _heartbeat_loop(
@@ -393,15 +407,20 @@ async def _download_and_extract(
 
     # Dedup after SHA resolution: reuse completed result for same commit.
     task = await get_task_async(task_id)
-    if task is not None and download_result is not None and download_result.commit_sha:
+    if (
+        task is not None
+        and task.allow_result_reuse
+        and download_result is not None
+        and download_result.commit_sha
+    ):
         existing = await find_completed_by_repo_sha_async(
             task.repo_url, download_result.commit_sha, task.scanner_version
         )
         if existing is not None and existing.id != task_id:
             from app.services.task_manager import complete_as_reused_async
-            ok = await complete_as_reused_async(task_id, existing)
-            cleanup_download(download_result.temp_file)
+            ok = await complete_as_reused_async(task_id, existing, worker_id=claim_token)
             if ok:
+                cleanup_download(download_result.temp_file)
                 logger.info("Task deduplicated to completed result")
                 return None, None, None
             # Fall through to full scan if copy failed.
@@ -515,6 +534,7 @@ async def _process_task(task_id: str, claim_token: str | None = None) -> None:
         if task is None:
             logger.error("Task %s not found", task_id)
             return
+        is_upload = task.repo_url.startswith(LOCAL_UPLOAD_PREFIX)
         if claim_token is None:
             claim_token = task.worker_id
         if task.status not in (STATUS_RUNNING, STATUS_PENDING):
@@ -526,8 +546,6 @@ async def _process_task(task_id: str, claim_token: str | None = None) -> None:
         if await _check_cancelled(task_id):
             await mark_cancelled_async(task_id)
             return
-
-        is_upload = task.repo_url.startswith(LOCAL_UPLOAD_PREFIX)
 
         if is_upload:
             await _mark_running_owned(task_id, STAGE_EXTRACTING, 50, claim_token)
@@ -833,9 +851,6 @@ async def _process_task(task_id: str, claim_token: str | None = None) -> None:
                 "LLM analysis stage failed for task %s: %s (non-blocking)",
                 task_id, type(e).__name__,
             )
-        finally:
-            pop_user_config(task_id)
-
         if await _check_cancelled(task_id):
             await mark_cancelled_async(task_id)
             return
@@ -868,7 +883,6 @@ async def _process_task(task_id: str, claim_token: str | None = None) -> None:
         )
     finally:
         consume_extract()
-        pop_user_config(task_id)
         _cancel_events.pop(task_id, None)
 
         if download_result is not None:
@@ -879,7 +893,7 @@ async def _process_task(task_id: str, claim_token: str | None = None) -> None:
                 cleanup_failed = True
                 metrics_mod.inc_counter("vibecheck_cleanup_failures_total")
 
-        if extract_dest is not None:
+        if extract_dest is not None and not is_upload:
             # Recursive temp cleanup can outlast any request budget, so it must
             # not run on the event loop. The shield keeps a shutdown cancel from
             # abandoning the delete — the worker thread finishes it either way.
@@ -892,6 +906,15 @@ async def _process_task(task_id: str, claim_token: str | None = None) -> None:
                 cleaned = False
             if not cleaned:
                 cleanup_failed = True
+
+        try:
+            latest_task = await get_task_async(task_id)
+            if latest_task is not None and latest_task.is_terminal:
+                if not await cleanup_terminal_task_resources(task_id, is_upload=is_upload):
+                    cleanup_failed = True
+        except Exception as error:
+            cleanup_failed = True
+            logger.warning("Could not confirm task cleanup: %s", type(error).__name__)
 
         if cleanup_failed:
             logger.warning(
@@ -922,6 +945,7 @@ async def _dispatcher_loop() -> None:
     poll = settings.dispatcher_poll_seconds
     last_reaper = 0.0
     reaper_every = max(1.0, float(settings.lease_reaper_seconds))
+    last_maintenance = time.monotonic()
     try:
         while not _stopping:
             try:
@@ -940,6 +964,14 @@ async def _dispatcher_loop() -> None:
                     await recover_expired_tasks_async()
                 except Exception as e:
                     logger.error("Lease reaper failed: %s", type(e).__name__)
+
+            if now_m - last_maintenance >= _MAINTENANCE_INTERVAL_SECONDS:
+                last_maintenance = now_m
+                try:
+                    await cleanup_expired_tasks_async()
+                    await cleanup_stale_temp_files_async()
+                except Exception as error:
+                    logger.warning("Task maintenance failed: %s", type(error).__name__)
 
             free = settings.max_running_tasks - len(_active)
             if free <= 0:
@@ -1112,6 +1144,13 @@ async def cancel_task_locally(task_id: str) -> None:
     """Signal cooperative cancel to a worker in this process."""
     _get_cancel_event(task_id).set()
     await mark_cancelled_async(task_id)
+
+
+def signal_task_cancelled(task_id: str) -> None:
+    """Notify a local worker after the cancellation has been persisted."""
+    event = _cancel_events.get(task_id)
+    if event is not None:
+        event.set()
 
 
 def active_task_count() -> int:

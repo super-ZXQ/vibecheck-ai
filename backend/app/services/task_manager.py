@@ -52,6 +52,8 @@ async def admit_repo_task_async(
     scanner_version: str | None = None,
     max_attempts: int | None = None,
     submitter_key: str | None = None,
+    task_id: str | None = None,
+    allow_result_reuse: bool = True,
 ) -> tuple[TaskRecord, bool]:
     """Async admission wrapper for API routes."""
     factory = get_session_factory()
@@ -65,6 +67,8 @@ async def admit_repo_task_async(
                 scanner_version=scanner_version,
                 max_attempts=max_attempts,
                 submitter_key=submitter_key,
+                task_id=task_id,
+                allow_result_reuse=allow_result_reuse,
             )
             await session.commit()
             return task, created
@@ -102,6 +106,7 @@ async def admit_upload_task_async(
     *,
     max_attempts: int | None = None,
     submitter_key: str | None = None,
+    task_id: str | None = None,
 ) -> TaskRecord:
     factory = get_session_factory()
     async with factory() as session:
@@ -113,6 +118,7 @@ async def admit_upload_task_async(
                 repo_name,
                 max_attempts=max_attempts,
                 submitter_key=submitter_key,
+                task_id=task_id,
             )
             await session.commit()
             return task
@@ -374,20 +380,42 @@ async def find_completed_by_repo_sha_async(
 
 
 async def complete_as_reused_async(
-    new_task_id: str, source_task: TaskRecord
+    new_task_id: str, source_task: TaskRecord, *, worker_id: str | None = None
 ) -> bool:
+    from sqlalchemy import select
+
+    from app.db.models import ScanResultRow, TaskRow
+
     factory = get_session_factory()
     async with factory() as session:
-        await result_repo.copy_task_results(session, source_task.id, new_task_id)
-        await task_repo.mark_completed(
+        task = await session.get(TaskRow, new_task_id, with_for_update=True)
+        if (
+            task is None
+            or not task.allow_result_reuse
+            or not source_task.allow_result_reuse
+            or task.cancelled_at is not None
+            or task.status not in (STATUS_PENDING, STATUS_RUNNING)
+            or (worker_id is not None and task.worker_id != worker_id)
+        ):
+            return False
+        existing_scan = await session.scalar(
+            select(ScanResultRow.task_id).where(ScanResultRow.task_id == new_task_id)
+        )
+        if existing_scan is not None:
+            return False
+        if not await result_repo.copy_task_results(session, source_task.id, new_task_id):
+            return False
+        completed = await task_repo.mark_completed(
             session,
             new_task_id,
             file_count=source_task.file_count or 0,
             total_size=source_task.total_size or 0,
             top_level_dir=source_task.top_level_dir or "reused",
             reused_from_task_id=source_task.id,
-            worker_id=None,
+            worker_id=worker_id,
         )
+        if not completed:
+            return False
         await session.commit()
     metrics_mod.inc_counter("vibecheck_deduplicated_tasks_total")
     return True

@@ -72,8 +72,11 @@ Task ownership (all task-scoped routes above, plus /cancel):
 import logging
 import uuid
 
-from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile, status
+from fastapi import APIRouter, File, Form, Header, HTTPException, Request, UploadFile, status
+from fastapi.routing import APIRoute
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import Response
 
 from app.core.config import settings
 from app.core.error_codes import (
@@ -98,9 +101,13 @@ from app.core.task_access import (
     ensure_task_access,
     submitter_key_for_create,
 )
-from app.services.background_runner import trigger_queue_processing
+from app.services.background_runner import (
+    cleanup_terminal_task_resources,
+    signal_task_cancelled,
+    trigger_queue_processing,
+)
 from app.services.llm_service import get_llm_analysis_async
-from app.services.llm_user_config import store_user_config
+from app.services.llm_user_config import pop_user_config, store_user_config
 from app.services.quality_service import (
     QualityReportInternalError,
     get_quality_report_async,
@@ -234,7 +241,10 @@ async def create_check(
         )
 
     submitter_key = submitter_key_for_create(x_submitter_key)
+    task_id = str(uuid.uuid4())
+    has_override = store_user_config(task_id, x_llm_api_key, x_llm_base_url, x_llm_model)
 
+    created = False
     try:
         task, created = await admit_repo_task_async(
             repo_info.url,
@@ -242,6 +252,8 @@ async def create_check(
             repo_info.repo,
             scanner_version=SCANNER_VERSION,
             submitter_key=submitter_key,
+            task_id=task_id,
+            allow_result_reuse=not has_override,
         )
     except QueueCapacityError:
         raise HTTPException(
@@ -251,6 +263,9 @@ async def create_check(
                 "error_message": get_error_message(QUEUE_FULL),
             },
         )
+    finally:
+        if not created:
+            pop_user_config(task_id)
 
     if not created:
         return CheckResponse(
@@ -259,7 +274,6 @@ async def create_check(
             check_url=f"/api/check/{task.id}",
         )
 
-    store_user_config(task.id, x_llm_api_key, x_llm_base_url, x_llm_model)
     await trigger_queue_processing()
 
     return CheckResponse(
@@ -281,7 +295,35 @@ def _upload_error_http_status(code: str) -> int:
     return status.HTTP_400_BAD_REQUEST
 
 
-@router.post("/api/check/upload", response_model=CheckResponse, status_code=status.HTTP_202_ACCEPTED)
+class _UploadRoute(APIRoute):
+    """Use the project-wide file limit during multipart parsing."""
+
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def handle_upload(request: Request) -> Response:
+            try:
+                # FastAPI reuses the parsed form and its declared field validation.
+                async with request.form(max_files=settings.max_file_count):
+                    return await handle(request)
+            except StarletteHTTPException as error:
+                if error.status_code == 400 and str(error.detail).startswith("Too many files."):
+                    raise HTTPException(
+                        status_code=413,
+                        detail={
+                            "error_code": UPLOAD_TOO_LARGE,
+                            "error_message": get_error_message(UPLOAD_TOO_LARGE),
+                        },
+                    ) from error
+                raise
+
+        return handle_upload
+
+
+upload_router = APIRouter(route_class=_UploadRoute)
+
+
+@upload_router.post("/api/check/upload", response_model=CheckResponse, status_code=status.HTTP_202_ACCEPTED)
 async def create_upload_check(
     mode: str = Form(default="archive"),
     file: list[UploadFile] = File(...),
@@ -351,18 +393,24 @@ async def create_upload_check(
             },
         )
 
-    # Only now create the task (rejected uploads never create tasks).
+    # Publish the queue row after the input and per-task credentials are ready.
+    task_id = str(uuid.uuid4())
+    staged = upload_source_dir(task_id)
+    ready = False
     try:
+        dest_root.rename(staged)
+        ready = True
+        store_user_config(task_id, x_llm_api_key, x_llm_base_url, x_llm_model)
         task = await admit_upload_task_async(
-            repo_url=f"{LOCAL_UPLOAD_PREFIX}{uuid.uuid4().hex}",
+            repo_url=f"{LOCAL_UPLOAD_PREFIX}{task_id}",
             owner="local",
             repo_name="上传项目",
             submitter_key=submitter_key,
+            task_id=task_id,
         )
-        staged = upload_source_dir(task.id)
-        dest_root.rename(staged)
     except QueueCapacityError:
-        cleanup_temp_dir(dest_root)
+        pop_user_config(task_id)
+        cleanup_temp_dir(staged)
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={
@@ -371,7 +419,8 @@ async def create_upload_check(
             },
         )
     except Exception as e:
-        cleanup_temp_dir(dest_root)
+        pop_user_config(task_id)
+        cleanup_temp_dir(staged if ready else dest_root)
         logger.error("Failed to create upload task: %s", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -381,7 +430,6 @@ async def create_upload_check(
             },
         )
 
-    store_user_config(task.id, x_llm_api_key, x_llm_base_url, x_llm_model)
     await trigger_queue_processing()
 
     return CheckResponse(
@@ -389,6 +437,9 @@ async def create_upload_check(
         status=task.status,
         check_url=f"/api/check/{task.id}",
     )
+
+
+router.include_router(upload_router)
 
 
 class CancelResponse(BaseModel):
@@ -434,16 +485,14 @@ async def cancel_check(task_id: str, x_submitter_key: SubmitterKeyHeader = None)
         )
     ensure_task_access(task, x_submitter_key)
 
-    # Signal in-process worker first, then persist cancel state.
-    try:
-        if task.status == STATUS_RUNNING:
-            from app.services.background_runner import _get_cancel_event
-            _get_cancel_event(task_id).set()
-    except Exception:
-        pass
-
     resulting = await request_cancel_async(task_id)
+    if resulting == STATUS_RUNNING:
+        signal_task_cancelled(task_id)
     final = await get_task_async(task_id)
+    if resulting == STATUS_CANCELLED:
+        await cleanup_terminal_task_resources(
+            task_id, is_upload=task.repo_url.startswith(LOCAL_UPLOAD_PREFIX)
+        )
     final_status = final.api_status if final else resulting
     cancelled = bool(
         final and final.status == "cancelled"

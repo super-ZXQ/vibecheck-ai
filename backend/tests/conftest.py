@@ -209,6 +209,21 @@ def unique_repo(owner: str = "u", name: str = "r") -> str:
     return f"https://github.com/{owner}/{name}-{uuid.uuid4().hex[:8]}"
 
 
+def save_empty_scan_for_task(task_id: str, files_scanned: int) -> None:
+    """Persist a successful scan with no findings for a reuse fixture."""
+    from app.scanner.base import ScanResult
+    from app.services.scan_result_service import save_scan_result
+
+    save_scan_result(task_id, ScanResult(
+        findings=(),
+        notices=(),
+        skipped_files=(),
+        scan_errors=(),
+        total_files_scanned=files_scanned,
+        total_lines_scanned=0,
+    ))
+
+
 def make_extract_under_tmp(name: str = "task-mock-extract"):
     from app.core.config import settings
     from app.core.safe_extract import ExtractionResult

@@ -25,8 +25,12 @@ ASYNC:
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
+import socket
+import ssl
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -39,7 +43,7 @@ from app.services.llm_fallback_templates import (
     GENERIC_FALLBACK,
     get_fallback_template,
 )
-from app.services.llm_user_config import is_public_endpoint
+from app.services.llm_user_config import resolve_public_addresses
 
 logger = logging.getLogger(__name__)
 
@@ -216,7 +220,11 @@ def _base_url_is_user_supplied(user_config: dict | None, base_url: str) -> bool:
     """
     if not user_config or not base_url:
         return False
-    return (user_config.get("base_url") or "").strip() == base_url
+    return bool(
+        (user_config.get("api_key") or "").strip()
+        and (user_config.get("model") or "").strip()
+        and (user_config.get("base_url") or "").strip() == base_url
+    )
 
 
 def _normalize_llm_endpoint(raw: str) -> str:
@@ -232,6 +240,60 @@ def _normalize_llm_endpoint(raw: str) -> str:
     return f"{url}/chat/completions"
 
 
+class _PublicHTTPSConnection(http.client.HTTPSConnection):
+    """Dial only the approved addresses, with TLS verified for the URL host."""
+
+    def __init__(
+        self, host: str, port: int, addresses: tuple[str, ...], timeout: float
+    ) -> None:
+        self._tls_context = ssl.create_default_context()
+        super().__init__(host, port, timeout=timeout, context=self._tls_context)
+        self._addresses = addresses
+        self._connect_timeout = timeout
+
+    def connect(self) -> None:
+        deadline = time.monotonic() + self._connect_timeout
+        last_error: OSError | None = None
+        for address in self._addresses:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                connection = socket.create_connection((address, self.port), remaining)
+            except OSError as error:
+                last_error = error
+                continue
+            try:
+                self.sock = self._tls_context.wrap_socket(connection, server_hostname=self.host)
+            except BaseException:
+                connection.close()
+                raise
+            self.sock.settimeout(self._connect_timeout)
+            return
+        raise TimeoutError("Unable to connect to the user LLM endpoint") from last_error
+
+
+def _request_public_llm(
+    endpoint: str,
+    addresses: tuple[str, ...],
+    headers: dict[str, str],
+    body: bytes,
+    timeout: float,
+) -> tuple[int, bytes]:
+    target = urlsplit(endpoint)
+    assert target.hostname is not None
+    connection = _PublicHTTPSConnection(target.hostname, target.port or 443, addresses, timeout)
+    try:
+        # http.client sends only this request, without accepting proxy settings
+        # from the environment or following any redirect.
+        connection.request("POST", target.path, body=body, headers=headers)
+        with connection.getresponse() as response:
+            payload = response.read() if 200 <= response.status < 300 else b""
+            return response.status, payload
+    finally:
+        connection.close()
+
+
 def _call_llm_api(
     prompt: str,
     user_config: dict | None = None,
@@ -244,7 +306,6 @@ def _call_llm_api(
     Returns None on any failure (network error, timeout, auth error).
     Never raises — failures are logged and return None.
 
-    Uses urllib (standard library) to avoid adding dependencies.
     A complete user_config (api_key/base_url/model) overrides the
     server-side settings for this call only.
 
@@ -265,15 +326,12 @@ def _call_llm_api(
         logger.warning("LLM enabled but llm_model not configured")
         return None
 
-    # A browser-supplied base URL makes this an SSRF surface inside the
-    # deployment network, so it is re-checked against live DNS here. The
-    # operator's own llm_base_url is trusted and may point at a private
-    # gateway.
     endpoint = _normalize_llm_endpoint(base_url)
-    if _base_url_is_user_supplied(user_config, base_url):
-        if not is_public_endpoint(endpoint):
-            logger.warning("User LLM base URL did not resolve to a public host")
-            return None
+    user_endpoint = _base_url_is_user_supplied(user_config, base_url)
+    addresses = resolve_public_addresses(base_url) if user_endpoint else ()
+    if user_endpoint and not addresses:
+        logger.warning("User LLM base URL did not resolve to a public host")
+        return None
 
     headers = {
         "Content-Type": "application/json",
@@ -296,31 +354,27 @@ def _call_llm_api(
         settings.llm_timeout if timeout_seconds is None else max(1.0, timeout_seconds)
     )
     last_error: Exception | None = None
-    request_host = urlsplit(endpoint).hostname
     for attempt in range(attempts):
         try:
-            req = urllib.request.Request(
-                endpoint,
-                data=body,
-                headers=headers,
-                method="POST",
-            )
-            with urllib.request.urlopen(
-                req, timeout=request_timeout
-            ) as resp:
-                # urllib follows redirects. A host that redirects into an
-                # internal address must not have its body returned.
-                final_host = urlsplit(resp.geturl()).hostname
-                if final_host != request_host:
-                    logger.warning("LLM endpoint redirected to a different host")
+            if user_endpoint:
+                code, payload = _request_public_llm(endpoint, addresses, headers, body, request_timeout)
+                if not 200 <= code < 300:
+                    logger.warning("User LLM API returned HTTP %d", code)
+                    if code >= 500:
+                        continue
                     return None
-                response_data = json.loads(resp.read().decode("utf-8"))
-                # OpenAI-compatible response format.
-                choices = response_data.get("choices", [])
-                if choices:
-                    content = choices[0].get("message", {}).get("content", "")
-                    return content
-                return None
+            else:
+                req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=request_timeout) as resp:
+                    if urlsplit(resp.geturl()).hostname != urlsplit(endpoint).hostname:
+                        logger.warning("LLM endpoint redirected to a different host")
+                        return None
+                    payload = resp.read()
+            response_data = json.loads(payload.decode("utf-8"))
+            choices = response_data.get("choices", [])
+            if choices:
+                return choices[0].get("message", {}).get("content", "")
+            return None
         except urllib.error.HTTPError as e:
             last_error = e
             # 4xx errors are not retryable.
@@ -333,7 +387,7 @@ def _call_llm_api(
             logger.warning(
                 "LLM API returned HTTP %d (attempt %d)", e.code, attempt + 1
             )
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        except (OSError, http.client.HTTPException) as e:
             last_error = e
             logger.warning(
                 "LLM API request failed (attempt %d): %s",

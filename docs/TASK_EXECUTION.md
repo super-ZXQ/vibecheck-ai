@@ -81,13 +81,14 @@ completion (`mark_completed`):
   (`status IN ('pending','running') AND deduplication_key IS NOT NULL`), which
   is why the shared commit-level key must not be written earlier: two owners
   scanning one commit would collide
-- Commit SHA is resolved after GitHub download (codeload redirect / headers);
-  `set_resolved_commit_sha` records the SHA and publishes the commit-level key
-  only if the row is already completed, so both orderings end up discoverable
+- Commit SHA comes from public GitHub metadata or archive redirects and headers.
+  The commit-level key is published when the task is complete and allows reuse.
 - Completed match: new task copies desensitized result rows, sets
   `reused_from_task_id`, metrics `vibecheck_deduplicated_tasks_total`
 - Running match at submit: API returns the **existing** `task_id` (coalescing)
-- Local uploads are not reused across users by default
+- Local uploads and submissions with a complete user LLM configuration
+  get fresh results. The database records the cache policy with
+  `allow_result_reuse`; the model settings live in process memory.
 - `scanner_version` change invalidates reuse
 
 ## Task ownership (X-Submitter-Key)
@@ -131,6 +132,9 @@ Failure categories in `app/services/task_errors.py`:
 Backoff: exponential with jitter, persisted in `next_attempt_at` (workers
 never `sleep` a full backoff while holding a slot).
 
+An upload retains its staged source while waiting for its next attempt. The
+worker releases the source after the task reaches a terminal state.
+
 ## Concurrency
 
 - Default `MAX_RUNNING_TASKS=2` (bounded)
@@ -145,7 +149,7 @@ never `sleep` a full backoff while holding a slot).
 
 `POST /api/check/{task_id}/cancel`
 
-- `pending` → immediate `cancelled`
+- `pending` → immediate `cancelled`; staged upload and BYOK credentials are released
 - `running` → cooperative cancel between stages; temp + BYOK cleared
 - terminal → idempotent no-op
 - Path deletion only after verifying the target is under a temp root
@@ -156,6 +160,12 @@ never `sleep` a full backoff while holding a slot).
 - Never written to the database, logs, traces, or metric labels
 - Cleared on task finish/fail/cancel and on process shutdown
 - Missing key after restart → LLM stage degrades to templates (`source=fallback`)
+
+## Report retention
+
+Startup and dispatcher maintenance remove expired reports and their tasks.
+The dispatcher checks every five minutes, including while the queue is idle.
+The default retention period is 72 hours. Set `REPORT_TTL_HOURS=0` to retain reports.
 
 ## Observability
 

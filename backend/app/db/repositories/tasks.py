@@ -149,6 +149,7 @@ class TaskRecord:
     reused_from_task_id: str | None = None
     cancelled_at: datetime | str | None = None
     submitter_key: str | None = None
+    allow_result_reuse: bool = True
 
     @classmethod
     def from_row(cls, row: TaskRow) -> TaskRecord:
@@ -181,6 +182,7 @@ class TaskRecord:
             reused_from_task_id=row.reused_from_task_id,
             cancelled_at=row.cancelled_at,
             submitter_key=row.submitter_key,
+            allow_result_reuse=row.allow_result_reuse,
         )
 
     @property
@@ -273,6 +275,8 @@ async def admit_repo_task(
     scanner_version: str | None = None,
     max_attempts: int | None = None,
     submitter_key: str | None = None,
+    task_id: str | None = None,
+    allow_result_reuse: bool = True,
 ) -> tuple[TaskRecord, bool]:
     """Atomic coalesce-or-create for public repository tasks.
 
@@ -288,27 +292,30 @@ async def admit_repo_task(
     # Coalesce key for active GitHub tasks before commit SHA is known.
     # The owner scope keeps concurrent identical submissions separate per
     # browser while still merging repeats from the same browser.
-    coalesce_key = f"{normalized}|active|{version}|{_admission_scope(submitter_key)}"
-    result = await session.execute(
-        select(TaskRow).where(
-            TaskRow.deduplication_key == coalesce_key,
-            TaskRow.status.in_((STATUS_PENDING, STATUS_RUNNING)),
+    coalesce_key = None
+    if allow_result_reuse:
+        coalesce_key = f"{normalized}|active|{version}|{_admission_scope(submitter_key)}"
+        result = await session.execute(
+            select(TaskRow).where(
+                TaskRow.deduplication_key == coalesce_key,
+                TaskRow.status.in_((STATUS_PENDING, STATUS_RUNNING)),
+            )
         )
-    )
-    existing = result.scalars().first()
-    if existing is not None:
-        return TaskRecord.from_row(existing), False
-    # Fallback: URL normalize match among this submitter's active tasks
-    result = await session.execute(
-        select(TaskRow).where(
-            TaskRow.status.in_((STATUS_PENDING, STATUS_RUNNING)),
-            TaskRow.scanner_version == version,
-            _same_submitter_filter(submitter_key),
+        existing = result.scalars().first()
+        if existing is not None:
+            return TaskRecord.from_row(existing), False
+        # Fallback for active tasks written before the coalescing key.
+        result = await session.execute(
+            select(TaskRow).where(
+                TaskRow.status.in_((STATUS_PENDING, STATUS_RUNNING)),
+                TaskRow.scanner_version == version,
+                TaskRow.allow_result_reuse.is_(True),
+                _same_submitter_filter(submitter_key),
+            )
         )
-    )
-    for row in result.scalars():
-        if normalize_repo_url(row.repo_url) == normalized:
-            return TaskRecord.from_row(row), False
+        for row in result.scalars():
+            if normalize_repo_url(row.repo_url) == normalized:
+                return TaskRecord.from_row(row), False
 
     # Serialize admission count+insert (PostgreSQL transaction advisory lock).
     try:
@@ -323,9 +330,8 @@ async def admit_repo_task(
     if count >= settings.max_pending_tasks:
         raise QueueCapacityError("pending task queue is full")
 
-    task_id = str(uuid.uuid4())
     row = TaskRow(
-        id=task_id,
+        id=task_id or str(uuid.uuid4()),
         repo_url=repo_url,
         owner=owner,
         repo_name=repo_name,
@@ -339,12 +345,15 @@ async def admit_repo_task(
         scanner_version=version,
         deduplication_key=coalesce_key,
         submitter_key=submitter_key,
+        allow_result_reuse=allow_result_reuse,
     )
     try:
         session.add(row)
         await session.flush()
     except Exception:
         await session.rollback()
+        if coalesce_key is None:
+            raise
         # Concurrent admit won the unique partial index race — return winner.
         result = await session.execute(
             select(TaskRow).where(
@@ -367,6 +376,7 @@ async def admit_upload_task(
     *,
     max_attempts: int | None = None,
     submitter_key: str | None = None,
+    task_id: str | None = None,
 ) -> TaskRecord:
     submitter_key = _owner_digest(submitter_key)
     now = utc_now()
@@ -381,7 +391,7 @@ async def admit_upload_task(
     if int(pending.scalar_one() or 0) >= settings.max_pending_tasks:
         raise QueueCapacityError("pending task queue is full")
     row = TaskRow(
-        id=str(uuid.uuid4()),
+        id=task_id or str(uuid.uuid4()),
         repo_url=repo_url,
         owner=owner,
         repo_name=repo_name,
@@ -394,6 +404,7 @@ async def admit_upload_task(
         max_attempts=max_attempts or settings.max_task_attempts,
         scanner_version=SCANNER_VERSION,
         submitter_key=submitter_key,
+        allow_result_reuse=False,
     )
     session.add(row)
     await session.flush()
@@ -562,6 +573,9 @@ async def mark_completed(
         "file_count": file_count,
         "total_size": total_size,
         "top_level_dir": top_level_dir,
+        "error_code": None,
+        "error_message": None,
+        "failure_category": None,
         "worker_id": None,
         "lease_expires_at": None,
         "updated_at": now,
@@ -572,7 +586,7 @@ async def mark_completed(
     # Completion is the moment the row leaves uq_tasks_active_dedup, so the
     # shared commit-level key becomes safe to publish — and that key is what
     # lets another visitor's task reuse this scan instead of re-downloading.
-    if row.resolved_commit_sha:
+    if row.allow_result_reuse and row.resolved_commit_sha:
         values["deduplication_key"] = build_deduplication_key(
             row.repo_url, row.resolved_commit_sha, row.scanner_version
         )
@@ -671,7 +685,7 @@ async def mark_dead(
 
 async def request_cancel(session: AsyncSession, task_id: str) -> str:
     now = utc_now()
-    row = await session.get(TaskRow, task_id)
+    row = await session.get(TaskRow, task_id, with_for_update=True)
     if row is None:
         return "missing"
     if row.status in TERMINAL_STATUSES:
@@ -824,7 +838,7 @@ async def set_resolved_commit_sha(
         "resolved_commit_sha": commit_sha.strip().lower(),
         "updated_at": utc_now(),
     }
-    if row.status == STATUS_COMPLETED:
+    if row.status == STATUS_COMPLETED and row.allow_result_reuse:
         values["deduplication_key"] = build_deduplication_key(
             row.repo_url, values["resolved_commit_sha"], row.scanner_version
         )
@@ -840,7 +854,11 @@ async def find_completed_by_dedup_key(
         return None
     result = await session.execute(
         select(TaskRow)
-        .where(TaskRow.deduplication_key == dedup_key, TaskRow.status == STATUS_COMPLETED)
+        .where(
+            TaskRow.deduplication_key == dedup_key,
+            TaskRow.status == STATUS_COMPLETED,
+            TaskRow.allow_result_reuse.is_(True),
+        )
         .order_by(TaskRow.completed_at.desc().nullslast())
         .limit(1)
     )

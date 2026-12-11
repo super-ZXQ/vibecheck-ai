@@ -26,9 +26,13 @@ import zipfile
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import update
 
+from app.core.config import settings
 from app.db import database
-from app.services import background_runner, task_manager
+from app.db.models import TaskRow
+from app.db.session import session_scope
+from app.services import background_runner, llm_user_config, task_manager
 from app.services.upload_service import upload_source_dir
 from tests.conftest import make_normal_tarball
 
@@ -343,6 +347,63 @@ class TestUploadCleanup:
         # No task was created.
         assert task_manager.get_pending_count() == 0
 
+    def test_cancelling_pending_upload_releases_source_and_credentials(self, client):
+        response = client.post(
+            "/api/check/upload",
+            files={"file": ("demo.zip", make_project_zip(), "application/zip")},
+            headers={
+                "X-LLM-API-KEY": "test-key",
+                "X-LLM-BASE-URL": "https://api.example.com/v1",
+                "X-LLM-MODEL": "test-model",
+            },
+        )
+        assert response.status_code == 202
+        task_id = response.json()["task_id"]
+        assert upload_source_dir(task_id).is_dir()
+        assert llm_user_config.get_user_config(task_id) is not None
+
+        result = client.post(f"/api/check/{task_id}/cancel")
+
+        assert result.json()["cancelled"] is True
+        assert not upload_source_dir(task_id).exists()
+        assert llm_user_config.get_user_config(task_id) is None
+
+    @pytest.mark.asyncio
+    async def test_retry_uses_the_same_staged_source_and_cleans_it_on_success(
+        self, client, monkeypatch,
+    ):
+        monkeypatch.setattr(settings, "max_task_attempts", 2)
+        response = client.post(
+            "/api/check/upload",
+            files={"file": ("demo.zip", make_project_zip(), "application/zip")},
+        )
+        assert response.status_code == 202
+        task_id = response.json()["task_id"]
+        source = upload_source_dir(task_id)
+        assert (await task_manager.claim_next_pending_async("attempt-one")).id == task_id
+        with monkeypatch.context() as scoped_patch:
+            def timeout(_root):
+                raise TimeoutError("simulated transient scan timeout")
+
+            scoped_patch.setattr(background_runner, "scan_directory", timeout)
+            await background_runner._process_task(task_id, "attempt-one")
+
+        pending = await task_manager.get_task_async(task_id)
+        assert pending.status == "pending"
+        assert pending.error_code == "SCAN_TIMEOUT"
+        assert source.is_dir()
+
+        async with session_scope() as session:
+            await session.execute(
+                update(TaskRow).where(TaskRow.id == task_id).values(next_attempt_at=None)
+            )
+        assert (await task_manager.claim_next_pending_async("attempt-two")).id == task_id
+        await background_runner._process_task(task_id, "attempt-two")
+        completed = await task_manager.get_task_async(task_id)
+        assert completed.status == "completed"
+        assert completed.error_code is None
+        assert not source.exists()
+
     @pytest.mark.asyncio
     async def test_completed_upload_removes_staged_content(self, client, test_db):
         """The staged upload directory is deleted after processing."""
@@ -380,3 +441,15 @@ class TestUploadCleanup:
         task = task_manager.get_task(task_id)
         assert task.status == "failed"
         assert not upload_source_dir(task_id).exists()
+
+
+@pytest.mark.parametrize(("count", "expected"), [(2000, 202), (2001, 413)])
+def test_folder_multipart_limit_matches_project_limit(client, count, expected):
+    response = client.post(
+        "/api/check/upload",
+        data={"mode": "folder"},
+        files=[("file", (f"src/file-{index}.txt", b"example")) for index in range(count)],
+    )
+    assert response.status_code == expected
+    if expected == 413:
+        assert response.json()["detail"]["error_code"] == "UPLOAD_TOO_LARGE"

@@ -77,7 +77,7 @@ def _valid_base_url(raw: str) -> bool:
     credentials, a real dotted hostname, and no address in a non-global range.
     Obfuscated forms (``2130706433``, ``0x7f.0.0.1``) fall out of the hostname
     shape check. Names that *resolve* to an internal address are handled at
-    request time by :func:`is_public_endpoint`.
+    request time by :func:`resolve_public_addresses`.
     """
     if len(raw) > _MAX_BASE_URL_CHARS:
         return False
@@ -89,6 +89,8 @@ def _valid_base_url(raw: str) -> bool:
         return False
     try:
         parsed = urlsplit(raw)
+        if parsed.port == 0 or parsed.query or parsed.fragment:
+            return False
     except ValueError:
         return False
     host = parsed.hostname
@@ -97,38 +99,30 @@ def _valid_base_url(raw: str) -> bool:
     return not host.endswith(_RESERVED_HOST_SUFFIXES)
 
 
-def is_public_endpoint(raw: str) -> bool:
-    """Resolve a validated base URL and require every address to be global.
-
-    Guards against a public hostname pointing at loopback or the link-local
-    metadata address. Returns False on resolution failure — an endpoint we
-    cannot place is an endpoint we do not call.
-    """
+def resolve_public_addresses(raw: str) -> tuple[str, ...]:
+    """Return the verified connection addresses for an eligible HTTPS URL."""
+    if not _valid_base_url(raw):
+        return ()
     try:
         parsed = urlsplit(raw)
         host = parsed.hostname
         if not host:
-            return False
-        try:
-            literal = ipaddress.ip_address(host)
-        except ValueError:
-            literal = None
-        if literal is not None:
-            return literal.is_global
+            return ()
         records = socket.getaddrinfo(host, parsed.port or 443)
     except (OSError, ValueError):
-        return False
-    if not records:
-        return False
+        return ()
+    addresses: dict[str, None] = {}
     for record in records:
-        address = record[4][0]
         try:
-            resolved = ipaddress.ip_address(address)
+            resolved = ipaddress.ip_address(record[4][0])
         except ValueError:
-            return False
-        if not resolved.is_global:
-            return False
-    return True
+            return ()
+        if isinstance(resolved, ipaddress.IPv6Address) and resolved.ipv4_mapped:
+            resolved = resolved.ipv4_mapped
+        if not resolved.is_global or resolved.is_multicast or resolved.is_reserved:
+            return ()
+        addresses[str(resolved)] = None
+    return tuple(addresses)
 
 
 def store_user_config(
@@ -136,28 +130,28 @@ def store_user_config(
     api_key: str | None,
     base_url: str | None,
     model: str | None,
-) -> None:
+) -> bool:
     """Bind a caller-supplied LLM config to a task.
 
     Only stores entries that are both non-empty AND pass validation.
     A fully invalid config is ignored (the task falls back to the
     server-side settings, never fails).
 
-    Returns nothing; errors are silently ignored (log only the reason
-    class, never the value).
+    Return whether a complete override was stored. Partial entries can be
+    looked up by existing callers and never override the server settings.
     """
     api_key = (api_key or "").strip()
     base_url = (base_url or "").strip()
     model = (model or "").strip()
 
-    if not api_key and not base_url and not model:
-        return
+    if not (api_key or base_url or model):
+        return False
     if len(api_key) > _MAX_API_KEY_CHARS or len(model) > _MAX_MODEL_CHARS:
         logger.warning("User LLM config rejected for task %s", task_id)
-        return
+        return False
     if base_url and not _valid_base_url(base_url):
         logger.warning("User LLM base URL rejected for task %s", task_id)
-        return
+        return False
 
     with _LOCK:
         _prune_locked()
@@ -167,6 +161,7 @@ def store_user_config(
             "model": model,
             "_created": time.monotonic(),
         }
+    return bool(api_key and base_url and model)
 
 
 def get_user_config(task_id: str) -> dict | None:

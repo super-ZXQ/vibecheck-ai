@@ -122,6 +122,7 @@ export default function CheckPage() {
                   hook.assessment,
                   hook.repairPlan,
                   hook.llmAnalysis,
+                  hook.qualityReport,
                 )
               }
             >

@@ -2,12 +2,10 @@
 
 P2-3 Robustness:
 
-1. Startup cleanup: removes stale temp files/directories left by crashed
-   processes. Called once during FastAPI lifespan startup.
+1. Startup and periodic cleanup remove stale temp files left by crashed processes.
 
 2. Expired report cleanup: deletes tasks (and all related rows) older
-   than report_ttl_hours. Called on startup and periodically after every
-   cleanup_interval_tasks new task creations.
+   than report_ttl_hours. Runs on startup and during dispatcher maintenance.
 
 Security:
 - Never follows symlinks during temp cleanup.
@@ -18,22 +16,39 @@ Security:
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import logging
 import os
 import shutil
 import time
-from datetime import timezone
+from collections.abc import Collection
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from sqlalchemy import delete, select
+
 from app.core.config import settings
+from app.db.models import (
+    AssessmentResultRow,
+    LlmAnalysisResultRow,
+    QualityCheckResultRow,
+    RepairResultRow,
+    ScanResultRow,
+    TaskRow,
+)
+from app.db.repositories.tasks import STATUS_PENDING, STATUS_RUNNING, TERMINAL_STATUSES
+from app.db.session import get_session_factory
+from app.services.upload_service import LOCAL_UPLOAD_PREFIX
 
 logger = logging.getLogger(__name__)
+TEMP_ARTIFACT_PREFIXES = ("task-", "upload-", "download-", "extract-")
 
 # Counter for periodic cleanup trigger.
 _task_creation_counter: int = 0
 
 
-def cleanup_residual_temp_files() -> int:
+def cleanup_residual_temp_files(protected_upload_ids: Collection[str] = ()) -> int:
     """Remove stale temp files and directories from settings.tmp_dir.
 
     Called on startup to clean up after process crashes. Removes:
@@ -61,6 +76,11 @@ def cleanup_residual_temp_files() -> int:
     removed = 0
     skipped = 0
     for entry in root_resolved.iterdir():
+        if not entry.name.startswith(TEMP_ARTIFACT_PREFIXES):
+            continue
+        if entry.name.startswith("upload-") and entry.name[7:] in protected_upload_ids:
+            skipped += 1
+            continue
         try:
             entry_resolved = entry.resolve()
             # Ensure entry is within root.
@@ -95,9 +115,9 @@ def cleanup_residual_temp_files() -> int:
             logger.warning("Failed to remove stale temp entry: %s", entry.name)
 
     if removed > 0:
-        logger.info("Startup cleanup: removed %d stale temp item(s)", removed)
+        logger.info("Temp cleanup: removed %d stale temp item(s)", removed)
     if skipped > 0:
-        logger.info("Startup cleanup: kept %d in-use temp item(s)", skipped)
+        logger.info("Temp cleanup: kept %d in-use temp item(s)", skipped)
     return removed
 
 
@@ -111,40 +131,38 @@ def _onerror_log(func, path, exc_info):
         logger.warning("Could not remove read-only temp file: %s", path)
 
 
-def cleanup_expired_tasks() -> int:
-    """Delete expired completed/failed tasks via SQLAlchemy async repository."""
+async def cleanup_stale_temp_files_async() -> int:
+    """Keep uploaded sources for all pending and running attempts."""
+    async with get_session_factory()() as session:
+        active_upload_ids = await session.scalars(
+            select(TaskRow.id).where(
+                TaskRow.status.in_((STATUS_PENDING, STATUS_RUNNING)),
+                TaskRow.repo_url.startswith(LOCAL_UPLOAD_PREFIX),
+            )
+        )
+        protected = frozenset(active_upload_ids)
+    return await asyncio.to_thread(cleanup_residual_temp_files, protected)
+
+
+async def cleanup_expired_tasks_async() -> int:
+    """Delete expired terminal tasks and their reports in bounded batches."""
     if settings.report_ttl_hours <= 0:
         return 0
-    import asyncio
-    import concurrent.futures
-    from datetime import datetime, timedelta
-
-    from sqlalchemy import delete, select
-
-    from app.db.models import (
-        AssessmentResultRow,
-        LlmAnalysisResultRow,
-        QualityCheckResultRow,
-        RepairResultRow,
-        ScanResultRow,
-        TaskRow,
-    )
-    from app.db.session import get_session_factory
-
-    async def _run() -> int:
-        factory = get_session_factory()
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=settings.report_ttl_hours)
-        async with factory() as session:
-            result = await session.execute(
-                select(TaskRow.id, TaskRow.completed_at).where(
-                    TaskRow.status.in_(("completed", "failed", "cancelled", "dead")),
-                    TaskRow.completed_at.isnot(None),
-                    TaskRow.completed_at < cutoff,
-                )
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=settings.report_ttl_hours)
+    batch_size = 500
+    removed = 0
+    async with get_session_factory()() as session:
+        while True:
+            batch = await session.scalars(
+                select(TaskRow.id)
+                .where(TaskRow.status.in_(TERMINAL_STATUSES), TaskRow.completed_at < cutoff)
+                .order_by(TaskRow.completed_at, TaskRow.id)
+                .limit(batch_size)
+                .with_for_update(skip_locked=True)
             )
-            ids = [row[0] for row in result.all()]
+            ids = list(batch)
             if not ids:
-                return 0
+                return removed
             for model in (
                 LlmAnalysisResultRow,
                 QualityCheckResultRow,
@@ -155,14 +173,19 @@ def cleanup_expired_tasks() -> int:
                 await session.execute(delete(model).where(model.task_id.in_(ids)))
             await session.execute(delete(TaskRow).where(TaskRow.id.in_(ids)))
             await session.commit()
-            return len(ids)
+            removed += len(ids)
+            if len(ids) < batch_size:
+                return removed
 
+
+def cleanup_expired_tasks() -> int:
+    """Sync facade for legacy script and test callers."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(_run())
+        return asyncio.run(cleanup_expired_tasks_async())
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, _run()).result()
+        return pool.submit(asyncio.run, cleanup_expired_tasks_async()).result()
 
 
 

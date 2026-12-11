@@ -16,17 +16,22 @@ No real credentials, network resources or GitHub API calls are involved.
 import io
 import json
 import zipfile
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core.github import DownloadResult, parse_repo_url
 from app.db import database
-from app.services import background_runner, llm_user_config
+from app.services import background_runner, llm_user_config, task_manager
 from app.services.llm_service import (
     _call_llm_api,
+    _PublicHTTPSConnection,
     _resolve_llm_config,
     generate_and_save_llm_analysis,
 )
+from tests.conftest import make_normal_tarball
 
 # --- Fixtures (mirror test_upload_api) ---
 
@@ -206,7 +211,7 @@ class TestPublicEndpointResolution:
         ],
     )
     def test_rejects_non_global_ip_literals(self, url):
-        assert llm_user_config.is_public_endpoint(url) is False
+        assert llm_user_config.resolve_public_addresses(url) == ()
 
     def test_accepts_publicly_resolved_name(self, monkeypatch):
         monkeypatch.setattr(
@@ -214,7 +219,9 @@ class TestPublicEndpointResolution:
             "getaddrinfo",
             lambda host, port: [(2, 1, 6, "", ("93.184.216.34", 443))],
         )
-        assert llm_user_config.is_public_endpoint("https://llm.example.com/v1")
+        assert llm_user_config.resolve_public_addresses("https://llm.example.com/v1") == (
+            "93.184.216.34",
+        )
 
     def test_rejects_name_resolving_to_loopback(self, monkeypatch):
         """DNS rebinding style: public name, private answer."""
@@ -223,7 +230,7 @@ class TestPublicEndpointResolution:
             "getaddrinfo",
             lambda host, port: [(2, 1, 6, "", ("127.0.0.1", 443))],
         )
-        assert not llm_user_config.is_public_endpoint("https://evil.example.com/v1")
+        assert not llm_user_config.resolve_public_addresses("https://llm.example.com/v1")
 
     def test_rejects_when_any_answer_is_private(self, monkeypatch):
         monkeypatch.setattr(
@@ -234,7 +241,7 @@ class TestPublicEndpointResolution:
                 (2, 1, 6, "", ("192.168.1.1", 443)),
             ],
         )
-        assert not llm_user_config.is_public_endpoint("https://evil.example.com/v1")
+        assert not llm_user_config.resolve_public_addresses("https://llm.example.com/v1")
 
     def test_rejects_unresolvable_name(self, monkeypatch):
         import socket as _socket
@@ -243,7 +250,7 @@ class TestPublicEndpointResolution:
             raise _socket.gaierror("named used for node does not resolve")
 
         monkeypatch.setattr(llm_user_config.socket, "getaddrinfo", raise_gaierror)
-        assert not llm_user_config.is_public_endpoint("https://gone.example/v1")
+        assert not llm_user_config.resolve_public_addresses("https://gone.example/v1")
 
     def test_rejects_oversized_api_key(self):
         llm_user_config.store_user_config(
@@ -320,6 +327,46 @@ class TestApiBinding:
         assert resp.status_code == 202
         task_id = resp.json()["task_id"]
         assert llm_user_config.get_user_config(task_id) is None
+
+    @pytest.mark.asyncio
+    async def test_same_commit_uses_new_model_without_entering_shared_cache(
+        self, client, test_db, monkeypatch
+    ):
+        sha = "a" * 40
+        payload = make_normal_tarball()
+
+        async def mock_download(url):
+            path = Path(test_db) / "tmp" / "download-test.tar.gz"
+            path.write_bytes(payload)
+            return DownloadResult(path, parse_repo_url(url), len(payload), sha)
+
+        monkeypatch.setattr(background_runner, "download_tarball", mock_download)
+        generate = Mock()
+        monkeypatch.setattr(background_runner, "generate_and_save_llm_analysis", generate)
+        repo = {"repo_url": "https://github.com/example/sample"}
+        first = client.post("/api/check", json=repo)
+        assert first.status_code == 202
+        first_id = first.json()["task_id"]
+        await background_runner._process_task(first_id)
+        generate.reset_mock()
+        second = client.post("/api/check", json=repo, headers={
+            "X-LLM-API-KEY": "test-key",
+            "X-LLM-BASE-URL": "https://api.example.com/v1",
+            "X-LLM-MODEL": "new-model",
+        })
+        assert second.status_code == 202
+        second_id = second.json()["task_id"]
+        await background_runner._process_task(second_id)
+
+        generate.assert_called_once_with(second_id, {
+            "api_key": "test-key", "base_url": "https://api.example.com/v1", "model": "new-model",
+        })
+        task = await task_manager.get_task_async(second_id)
+        assert task.status == "completed"
+        assert task.reused_from_task_id is None
+        assert not task.allow_result_reuse
+        reusable = await task_manager.find_completed_by_repo_sha_async(repo["repo_url"], sha)
+        assert reusable.id == first_id
 
     def test_check_endpoint_ignores_invalid_base_url(self, client):
         resp = client.post(
@@ -406,8 +453,9 @@ class TestResolveConfig:
 
 
 class FakeLLMResponse:
-    def __init__(self, url: str):
+    def __init__(self, url: str, status: int = 200):
         self._url = url
+        self.status = status
 
     def __enter__(self):
         return self
@@ -430,15 +478,16 @@ class TestCallLlmApiUserConfig:
     def test_uses_user_base_url_key_and_model(self, monkeypatch):
         captured = {}
 
-        def fake_urlopen(req, timeout=None):
-            captured["url"] = req.full_url
-            captured["auth"] = req.get_header("Authorization")
-            captured["body"] = json.loads(req.data.decode("utf-8"))
-            return FakeLLMResponse(req.full_url)
+        connection = Mock()
+        connection.getresponse.return_value = FakeLLMResponse("https://api.u.example.com")
 
-        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+        def fake_connection(host, port, addresses, timeout):
+            captured.update(host=host, port=port, addresses=addresses)
+            return connection
+
+        monkeypatch.setattr("app.services.llm_service._PublicHTTPSConnection", fake_connection)
         monkeypatch.setattr(
-            "app.services.llm_service.is_public_endpoint", lambda url: True
+            "app.services.llm_service.resolve_public_addresses", lambda url: ("93.184.216.34",)
         )
         # Server config is stale; only the user config is set.
         monkeypatch.setattr("app.core.config.settings.llm_enabled", False)
@@ -451,21 +500,20 @@ class TestCallLlmApiUserConfig:
             },
         )
         assert result is not None
-        assert captured["url"] == "https://api.u.example.com/v1/chat/completions"
-        assert captured["auth"] == "Bearer user-key"
-        assert captured["body"]["model"] == "user-model"
+        assert captured == {
+            "host": "api.u.example.com", "port": 443, "addresses": ("93.184.216.34",),
+        }
+        assert connection.request.call_args.args == ("POST", "/v1/chat/completions")
+        payload = connection.request.call_args.kwargs
+        assert payload["headers"]["Authorization"] == "Bearer user-key"
+        assert json.loads(payload["body"])["model"] == "user-model"
 
     def test_user_base_url_rejected_when_not_public(self, monkeypatch):
         """The DNS-time guard must stop the request, not just warn."""
-        called = []
-
-        def fake_urlopen(req, timeout=None):
-            called.append(req.full_url)
-            return FakeLLMResponse(req.full_url)
-
-        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+        connection = Mock()
+        monkeypatch.setattr("app.services.llm_service._PublicHTTPSConnection", connection)
         monkeypatch.setattr(
-            "app.services.llm_service.is_public_endpoint", lambda url: False
+            "app.services.llm_service.resolve_public_addresses", lambda url: ()
         )
         monkeypatch.setattr("app.core.config.settings.llm_enabled", False)
         result = _call_llm_api(
@@ -477,7 +525,7 @@ class TestCallLlmApiUserConfig:
             },
         )
         assert result is None
-        assert called == []
+        connection.assert_not_called()
 
     def test_server_base_url_is_not_subject_to_user_guard(self, monkeypatch):
         """Operators may run a private LLM gateway; only headers are policed."""
@@ -488,11 +536,11 @@ class TestCallLlmApiUserConfig:
             return FakeLLMResponse(req.full_url)
 
         monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
-        def guard_must_not_run(url: str) -> bool:
+        def guard_must_not_run(url: str) -> tuple[str, ...]:
             raise AssertionError("public-endpoint guard ran for a server URL")
 
         monkeypatch.setattr(
-            "app.services.llm_service.is_public_endpoint", guard_must_not_run
+            "app.services.llm_service.resolve_public_addresses", guard_must_not_run
         )
         monkeypatch.setattr("app.core.config.settings.llm_enabled", True)
         monkeypatch.setattr(
@@ -504,19 +552,13 @@ class TestCallLlmApiUserConfig:
         assert result is not None
         assert captured["url"] == "http://llm.internal/v1/chat/completions"
 
-    def test_redirect_to_other_host_is_discarded(self, monkeypatch):
-        """urllib follows redirects; a body from another host is not returned."""
-
-        class RedirectingResponse(FakeLLMResponse):
-            def geturl(self):
-                return "https://169.254.169.254/latest/meta-data"
-
+    def test_user_redirect_stops_after_one_request(self, monkeypatch):
+        session = Mock()
+        session.getresponse.return_value = FakeLLMResponse("https://redirecting.example.com", 302)
+        connection = Mock(return_value=session)
+        monkeypatch.setattr("app.services.llm_service._PublicHTTPSConnection", connection)
         monkeypatch.setattr(
-            "app.services.llm_service.is_public_endpoint", lambda url: True
-        )
-        monkeypatch.setattr(
-            "urllib.request.urlopen",
-            lambda req, timeout=None: RedirectingResponse(req.full_url),
+            "app.services.llm_service.resolve_public_addresses", lambda url: ("93.184.216.34",)
         )
         monkeypatch.setattr("app.core.config.settings.llm_enabled", False)
         result = _call_llm_api(
@@ -528,6 +570,23 @@ class TestCallLlmApiUserConfig:
             },
         )
         assert result is None
+        connection.assert_called_once()
+        session.request.assert_called_once()
+        session.close.assert_called_once()
+
+    def test_user_connection_dials_checked_address_and_verifies_url_host(self, monkeypatch):
+        tcp_socket = Mock()
+        dial = Mock(return_value=tcp_socket)
+        monkeypatch.setattr("app.services.llm_service.socket.create_connection", dial)
+        connection = _PublicHTTPSConnection("api.example.com", 443, ("93.184.216.34",), 2)
+        tls_context = Mock()
+        connection._tls_context = tls_context
+
+        connection.connect()
+
+        assert dial.call_args.args[0] == ("93.184.216.34", 443)
+        tls_context.wrap_socket.assert_called_once_with(tcp_socket, server_hostname="api.example.com")
+        connection.close()
 
     def test_partial_user_config_does_not_override(self, monkeypatch):
         captured = {}

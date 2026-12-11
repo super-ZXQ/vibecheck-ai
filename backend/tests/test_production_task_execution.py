@@ -35,6 +35,7 @@ from app.services.task_errors import (
     is_retryable,
 )
 from app.services.task_manager import utc_now
+from tests.conftest import save_empty_scan_for_task
 
 
 @pytest.fixture
@@ -325,18 +326,23 @@ class TestErrorClassification:
 
 class TestDeduplication:
     @pytest.mark.asyncio
-    async def test_same_commit_reuses_completed(self, test_db, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("cached_scan", [True, False])
+    async def test_same_commit_reuses_only_completed_scan(
+        self, test_db, monkeypatch, tmp_path, cached_scan
+    ):
         monkeypatch.setattr(settings, "max_task_attempts", 1)
         sha = "b" * 40  # must match _mock_download commit_sha
         source = task_manager.create_task("https://github.com/u/dedup", "u", "dedup")
         task_manager.claim_next_pending("ws")
+        if cached_scan:
+            await asyncio.to_thread(save_empty_scan_for_task, source.id, 2)
         task_manager.mark_completed(source.id, 2, 100, "src")
         task_manager.set_resolved_commit_sha(source.id, sha)
         assert task_manager.get_task(source.id).deduplication_key
 
         dest = task_manager.create_task("https://github.com/u/dedup", "u", "dedup")
 
-        def mock_extract(tarball_bytes, tmp_root=None):
+        def mock_extract(tarball_bytes, tmp_root=None, *, dest_dir=None, cancel_event=None):
             return _mock_extract(tmp_path)
 
         with patch(
@@ -345,16 +351,18 @@ class TestDeduplication:
         ), patch(
             "app.services.background_runner.safe_extract_to_temp",
             side_effect=mock_extract,
-        ):
+        ) as extract:
             await background_runner._process_task(dest.id)
 
         rec = task_manager.get_task(dest.id)
         assert rec.status == "completed"
-        assert rec.reused_from_task_id == source.id
-        # Full scan must not run after dedup (extract skipped).
-        # download still runs to resolve SHA; extract may be skipped.
-        snap = metrics.snapshot()
-        assert snap["counters"].get("vibecheck_deduplicated_tasks_total", 0) >= 1
+        if cached_scan:
+            assert rec.reused_from_task_id == source.id
+            extract.assert_not_called()
+            assert metrics.snapshot()["counters"].get("vibecheck_deduplicated_tasks_total", 0) >= 1
+        else:
+            assert rec.reused_from_task_id is None
+            extract.assert_called_once()
 
     def test_running_coalesce_find(self, test_db):
         t = task_manager.create_task(

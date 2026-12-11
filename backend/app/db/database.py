@@ -50,6 +50,13 @@ async def _create_all_async() -> None:
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if conn.dialect.name == "postgresql":
+            # Development databases created without Alembic still need this
+            # column when reusing their existing Compose volume.
+            await conn.exec_driver_sql(
+                "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS "
+                "allow_result_reuse BOOLEAN NOT NULL DEFAULT TRUE"
+            )
 
 
 async def init_db_async() -> None:

@@ -13,6 +13,7 @@ from app.db.repositories import tasks as task_repo
 from app.db.session import get_session_factory
 from app.services import task_manager
 from app.services.task_manager import utc_now
+from tests.conftest import save_empty_scan_for_task
 
 
 async def _session():
@@ -175,6 +176,7 @@ async def test_dedup_key_and_completed_reuse(monkeypatch):
         "https://github.com/u/dedup", "u", "dedup"
     )
     await task_manager.claim_next_pending_async("ws")
+    await asyncio.to_thread(save_empty_scan_for_task, source.id, 2)
     await task_manager.mark_completed_async(source.id, 2, 100, "src")
     await task_manager._with_session(
         task_repo.set_resolved_commit_sha, source.id, sha

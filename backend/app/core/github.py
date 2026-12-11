@@ -19,7 +19,7 @@ import stat
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -163,14 +163,55 @@ def _extract_commit_sha(redirect_url: str, response_headers: dict | None = None)
 
 
 def _build_initial_headers() -> dict[str, str]:
-    """Build headers for the initial request to github.com."""
-    headers = {
+    """Build headers for the unauthenticated source archive requests."""
+    return {
         "Accept": "application/vnd.github+json",
         "User-Agent": "VibeCheck/0.1",
     }
-    if settings.github_token:
-        headers["Authorization"] = f"Bearer {settings.github_token}"
-    return headers
+
+
+def _check_github_status(code: int) -> None:
+    if code == 404:
+        raise GitHubDownloadError(
+            "Repository not found, does not exist, or is private",
+            code="REPOSITORY_NOT_FOUND",
+        )
+    if code in (403, 429):
+        raise GitHubDownloadError(
+            "GitHub API rate limit exceeded or access forbidden",
+            code="GITHUB_RATE_LIMITED",
+        )
+    if code != 200:
+        raise GitHubDownloadError(f"Download failed: HTTP {code}", code="DOWNLOAD_FAILED")
+
+
+async def _resolve_public_commit(
+    client: httpx.AsyncClient, api_repo_url: str, token: str
+) -> str | None:
+    """Use the server token for metadata while keeping archive reads public."""
+    headers = {**_build_initial_headers(), "Authorization": f"Bearer {token}"}
+    repo_response = await client.get(api_repo_url, headers=headers, follow_redirects=False)
+    if repo_response.is_redirect:
+        # A moved repository can still be handled by the anonymous archive
+        # request. The configured token stays on the original API request.
+        return None
+    _check_github_status(repo_response.status_code)
+    metadata = repo_response.json()
+    if metadata.get("private") is not False or metadata.get("visibility") != "public":
+        raise GitHubDownloadError("Repository is not public", code="PRIVATE_REPOSITORY")
+    branch = metadata.get("default_branch")
+    if not isinstance(branch, str) or not branch:
+        return None
+    commit_response = await client.get(
+        f"{api_repo_url}/commits/{quote(branch, safe='')}",
+        headers=headers,
+        follow_redirects=False,
+    )
+    if commit_response.is_redirect:
+        return None
+    _check_github_status(commit_response.status_code)
+    sha = commit_response.json().get("sha")
+    return sha.lower() if isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{40}", sha) else None
 
 
 # --- Streaming download ---
@@ -252,7 +293,8 @@ async def download_tarball(repo_url: str) -> DownloadResult:
     """
     repo_info = parse_repo_url(repo_url)
 
-    tarball_url = f"https://api.github.com/repos/{repo_info.owner}/{repo_info.repo}/tarball"
+    api_repo_url = f"https://api.github.com/repos/{repo_info.owner}/{repo_info.repo}"
+    tarball_url = f"{api_repo_url}/tarball"
     headers = _build_initial_headers()
     timeout = httpx.Timeout(settings.download_timeout, connect=10.0)
 
@@ -273,6 +315,13 @@ async def download_tarball(repo_url: str) -> DownloadResult:
         client_kwargs: dict = {"timeout": timeout, "trust_env": False}
         if settings.download_proxy:
             client_kwargs["proxy"] = settings.download_proxy
+        if token := settings.github_token:
+            async with httpx.AsyncClient(**client_kwargs) as metadata_client:
+                resolved_sha = await _resolve_public_commit(metadata_client, api_repo_url, token)
+            if resolved_sha:
+                tarball_url = (
+                    f"https://github.com/{repo_info.owner}/{repo_info.repo}/archive/{resolved_sha}.tar.gz"
+                )
         async with httpx.AsyncClient(**client_kwargs) as client:
             current_url = tarball_url
             current_headers = headers
@@ -308,7 +357,7 @@ async def download_tarball(repo_url: str) -> DownloadResult:
                                 f"{parsed.scheme}://{parsed.hostname}",
                                 code="INVALID_REPOSITORY",
                             )
-                        resolved_sha = _extract_commit_sha(redirect_url) or resolved_sha
+                        resolved_sha = resolved_sha or _extract_commit_sha(redirect_url)
 
                         # Strip auth headers when crossing host boundaries
                         redirect_parsed = urlparse(redirect_url)
@@ -319,29 +368,9 @@ async def download_tarball(repo_url: str) -> DownloadResult:
                         current_url = redirect_url
                         continue
 
-                    # Check HTTP status codes
-                    if response.status_code == 404:
-                        raise GitHubDownloadError(
-                            "Repository not found, does not exist, or is private",
-                            code="REPOSITORY_NOT_FOUND",
-                        )
-                    if response.status_code == 403:
-                        raise GitHubDownloadError(
-                            "GitHub API rate limit exceeded or access forbidden",
-                            code="GITHUB_RATE_LIMITED",
-                        )
-                    if response.status_code == 429:
-                        raise GitHubDownloadError(
-                            "GitHub API rate limit exceeded, please try again later",
-                            code="GITHUB_RATE_LIMITED",
-                        )
-                    if response.status_code != 200:
-                        raise GitHubDownloadError(
-                            f"Download failed: HTTP {response.status_code}",
-                            code="DOWNLOAD_FAILED",
-                        )
+                    _check_github_status(response.status_code)
                     resolved_sha = (
-                        _extract_commit_sha("", dict(response.headers)) or resolved_sha
+                        resolved_sha or _extract_commit_sha("", dict(response.headers))
                     )
 
                     # Early rejection via Content-Length (advisory only)

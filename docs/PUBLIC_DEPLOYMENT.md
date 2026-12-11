@@ -21,13 +21,13 @@ Alembic owns the production schema. Startup does not create tables in
 applied. Apply migrations before starting the backend:
 
 ```
-docker compose -f docker-compose.production.yml up -d postgres
-docker compose -f docker-compose.production.yml run --rm backend alembic upgrade head
-docker compose -f docker-compose.production.yml up -d backend frontend
+docker compose --env-file production.env -f docker-compose.production.yml up -d --wait postgres
+docker compose --env-file production.env -f docker-compose.production.yml run --build --rm backend alembic upgrade head
+docker compose --env-file production.env -f docker-compose.production.yml up --build -d --wait backend frontend
 ```
 
-`/api/ready` returns 503 with `"database schema is not initialized — run
-`alembic upgrade head`"` in the server log until step 2 has run.
+An incomplete schema prevents startup. Run step 2 before starting the API or
+upgrading an existing production database.
 
 ## Required production config
 

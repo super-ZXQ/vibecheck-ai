@@ -281,7 +281,8 @@ class Settings(BaseSettings):
     # Completed/failed tasks older than this are eligible for cleanup.
     # 0 means cleanup is disabled (retain forever).
     report_ttl_hours: int = Field(default=72, ge=0)
-    # Run cleanup every N new task creations (0 = only on startup).
+    # Task-count cleanup for legacy creation helpers (0 = disabled).
+    # The production dispatcher independently checks expiration by time.
     cleanup_interval_tasks: int = Field(default=10, ge=0)
 
     # --- CORS (P0-8) ---

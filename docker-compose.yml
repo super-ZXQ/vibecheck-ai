@@ -21,6 +21,7 @@ services:
       - "8000:8000"
     volumes:
       - ./backend:/app
+      - /app/app/quality/analyzers/frontend_analyzer/node_modules
     environment:
       - GITHUB_TOKEN=${GITHUB_TOKEN:-}
       - LLM_API_KEY=${LLM_API_KEY:-}

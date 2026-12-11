@@ -84,6 +84,7 @@ class TaskRow(Base):
     resolved_commit_sha: Mapped[str | None] = mapped_column(String(64))
     scanner_version: Mapped[str | None] = mapped_column(String(128))
     deduplication_key: Mapped[str | None] = mapped_column(Text)
+    allow_result_reuse: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
     reused_from_task_id: Mapped[str | None] = mapped_column(String(36))
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # SHA-256 digest of the browser's X-Submitter-Key (never the raw key);

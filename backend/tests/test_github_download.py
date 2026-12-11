@@ -39,6 +39,7 @@ class MockResponse:
         content: bytes = b"",
         is_redirect: bool = False,
         stream_chunks: list[bytes] | None = None,
+        json_body: dict | None = None,
     ):
         self.status_code = status_code
         self.headers = headers or {}
@@ -46,6 +47,10 @@ class MockResponse:
         self.is_redirect = is_redirect
         self._stream_chunks = stream_chunks or ([content] if content else [])
         self._closed = False
+        self._json_body = json_body
+
+    def json(self):
+        return self._json_body
 
     async def aiter_bytes(self, chunk_size=65536):
         """Simulate streaming response."""
@@ -164,12 +169,11 @@ class TestNormalRedirectDownload:
 
 # --- Test 2: Redirect request does NOT contain Authorization ---
 
-class TestAuthHeaderStripping:
-    """Test that Authorization is stripped on cross-host redirects."""
+class TestPublicArchiveAuthorization:
+    """The GitHub token is scoped to public metadata resolution."""
 
     @pytest.mark.asyncio
-    async def test_auth_stripped_on_redirect(self, tmp_path, monkeypatch):
-        """Authorization header must be removed when redirecting to codeload."""
+    async def test_public_archive_requests_are_anonymous(self, tmp_path, monkeypatch):
         monkeypatch.setattr("app.core.config.settings.tmp_dir", str(tmp_path))
         monkeypatch.setattr("app.core.config.settings.max_archive_size", 10 * 1024 * 1024)
         monkeypatch.setattr("app.core.config.settings.github_token", "ghp_synthetic_token")
@@ -185,19 +189,41 @@ class TestAuthHeaderStripping:
             content=SMALL_CONTENT,
         )
 
-        client = make_mock_client([redirect_resp, success_resp])
+        sha = "a" * 40
+        metadata = MockResponse(json_body={
+            "private": False, "visibility": "public", "default_branch": "main",
+        })
+        commit = MockResponse(json_body={"sha": sha})
+        metadata_client = make_mock_client([metadata, commit])
+        archive_client = make_mock_client([redirect_resp, success_resp])
 
-        with patch("app.core.github.httpx.AsyncClient", return_value=client):
+        with patch("app.core.github.httpx.AsyncClient", side_effect=[metadata_client, archive_client]):
             result = await download_tarball(REPO_URL)
 
-        # First request (to github.com) should have Authorization
-        assert "Authorization" in client.request_log[0]["headers"]
-
-        # Second request (to codeload.github.com) should NOT have Authorization
-        assert "Authorization" not in client.request_log[1]["headers"]
-        assert "authorization" not in client.request_log[1]["headers"]
-
+        assert all("Authorization" in req["headers"] for req in metadata_client.request_log)
+        assert all("authorization" not in {name.lower() for name in req["headers"]}
+                   for req in archive_client.request_log)
+        assert archive_client.request_log[0]["url"] == f"{REPO_URL}/archive/{sha}.tar.gz"
+        assert result.commit_sha == sha
         cleanup_download(result.temp_file)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("visibility", ["private", "internal"])
+    async def test_nonpublic_metadata_prevents_archive_request(self, tmp_path, monkeypatch, visibility):
+        monkeypatch.setattr("app.core.config.settings.tmp_dir", str(tmp_path))
+        monkeypatch.setattr("app.core.config.settings.github_token", "test-token")
+        metadata_client = make_mock_client([MockResponse(json_body={
+            "private": visibility == "private", "visibility": visibility, "default_branch": "main",
+        })])
+
+        with patch("app.core.github.httpx.AsyncClient", return_value=metadata_client) as factory:
+            with pytest.raises(GitHubDownloadError) as caught:
+                await download_tarball(REPO_URL)
+
+        assert caught.value.code == "PRIVATE_REPOSITORY"
+        assert factory.call_count == 1
+        assert len(metadata_client.request_log) == 1
+        assert list(tmp_path.glob("download-*.tar.gz")) == []
 
 
 # --- Test 3: Redirect to non-whitelisted domain ---

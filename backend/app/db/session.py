@@ -144,10 +144,8 @@ async def session_scope() -> AsyncIterator[AsyncSession]:
 async def check_database_ready() -> None:
     """Raise when PostgreSQL is unreachable or migrations are incomplete.
 
-    Required tables are derived from the ORM metadata, so adding a migration
-    (e.g. quality_check_results) automatically raises the readiness bar. A
-    database that was never migrated fails with an explicit message instead
-    of crashing later on the first query.
+    Required tables and columns come from the ORM metadata. A database with
+    missing migrations gets an actionable startup error.
     """
     from sqlalchemy import text
 
@@ -159,13 +157,17 @@ async def check_database_ready() -> None:
         result = await conn.execute(
             text(
                 """
-                SELECT table_name FROM information_schema.tables
+                SELECT table_name, column_name FROM information_schema.columns
                 WHERE table_schema = 'public'
                 """
             )
         )
-        present = {str(row[0]) for row in result}
-        required = {table.name for table in Base.metadata.sorted_tables}
+        present = {f"{row[0]}.{row[1]}" for row in result}
+        required = {
+            f"{table.name}.{column.name}"
+            for table in Base.metadata.sorted_tables
+            for column in table.columns
+        }
         missing = sorted(required - present)
         if missing:
             raise RuntimeError(
