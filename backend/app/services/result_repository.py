@@ -137,8 +137,12 @@ def save_repair_plan_sync(task_id: str, payload: dict[str, Any]) -> dict[str, An
     )
 
 
-def get_repair_plan_sync(task_id: str) -> dict[str, Any] | None:
-    return _run(_with_session(result_repo.get_repair_plan, task_id))
+def get_repair_sources_sync(task_id: str) -> dict[str, Any] | None:
+    return _run(_with_session(result_repo.get_repair_sources, task_id))
+
+
+def get_repair_plan_with_columns_sync(task_id: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    return _run(get_repair_plan_with_columns_async(task_id))
 
 
 def get_repair_plan_available_sync(task_id: str) -> bool:

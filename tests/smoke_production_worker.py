@@ -115,6 +115,8 @@ def main() -> None:
     assert {(defect["rule_id"], defect["evidence"][0]["line_start"]) for defect in defects} == {
         ("PY_ASSERT_TUPLE", 2), ("PY_DUPLICATE_KEY", 3),
     }
+    repair = get_json(f"{path}/repair-plan", key)
+    assert repair["plan_status"] == "complete" and repair["repair_groups"] == []
 
     try:
         get_json(path, uuid.uuid4().hex + uuid.uuid4().hex)

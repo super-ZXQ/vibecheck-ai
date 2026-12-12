@@ -2,7 +2,7 @@
 
 覆盖 background_runner.py 中的修复计划管道集成：
 1. 评估在修复计划之前保存：_setup_full_task 后评估与修复计划均存在
-2. 修复计划从 SQLite 读取（非内存）：generate_and_save_repair_plan 读取持久化结果
+2. 修复计划从 PostgreSQL 的同一次查询读取扫描结果与评估
 3. 修复计划在任务完成前保存：完整管道后任务状态为 completed 且修复计划存在
 4. 生成失败标记任务失败：RepairPlanInternalError → REPAIR_PLAN_INTERNAL_ERROR
 5. 持久化失败标记任务失败：RepairPlanPersistError → REPAIR_PLAN_PERSIST_FAILED
@@ -21,6 +21,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
 
 from app.core.error_codes import (
     INTERNAL_ERROR,
@@ -218,20 +220,10 @@ class TestRepairPipeline:
         assert persisted["task_id"] == task_id
         assert persisted["source_scan_updated_at"] == scan_updated_at
 
-    # --- 2. 修复计划从 SQLite 读取（非内存） ---
+    # --- 2. 修复计划读取同一份持久化快照 ---
 
     def test_repair_plan_reads_persisted_results(self, test_db):
-        """generate_and_save_repair_plan 从 SQLite 读取，而非内存。
-
-        验证方式：
-        1. _setup_full_task 保存扫描结果和评估到 SQLite。
-        2. generate_and_save_repair_plan 独立调用（不接收内存中的
-           ScanResult/AssessmentResult 对象）。
-        3. get_repair_result 返回的数据与 generate_and_save_repair_plan
-           返回的数据一致。
-        4. source_scan_updated_at 匹配 scan_results.updated_at（证明从
-           SQLite 读取时间戳，而非内存构造）。
-        """
+        """修复计划在一次查询中读取两个来源及其版本戳。"""
         task_id = _setup_full_task(test_db)
 
         # 获取持久化的扫描结果和时间戳
@@ -239,11 +231,23 @@ class TestRepairPipeline:
         assert scan_data is not None
         assert scan_updated_at is not None
 
-        # 独立调用 generate_and_save_repair_plan——它内部从 SQLite 读取
-        generated = generate_and_save_repair_plan(task_id)
+        source_queries = []
+
+        def record_source_queries(_conn, _cursor, statement, _parameters, _context, _executemany):
+            if statement.lstrip().startswith("SELECT") and (
+                "scan_results" in statement or "assessment_results" in statement
+            ):
+                source_queries.append(statement)
+
+        event.listen(Engine, "before_cursor_execute", record_source_queries)
+        try:
+            generated = generate_and_save_repair_plan(task_id)
+        finally:
+            event.remove(Engine, "before_cursor_execute", record_source_queries)
+        source_query, = source_queries
+        assert "scan_results" in source_query and "assessment_results" in source_query
         assert generated is not None
 
-        # 验证从 SQLite 读取的证据：source_scan_updated_at 匹配
         assert generated["source_scan_updated_at"] == scan_updated_at
 
         # get_repair_result 返回相同数据

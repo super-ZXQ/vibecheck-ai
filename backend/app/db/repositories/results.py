@@ -6,7 +6,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -124,22 +124,23 @@ async def save_scan_result(
 
 
 async def get_scan_result(session: AsyncSession, task_id: str) -> dict[str, Any] | None:
-    import json as _json
     row = await session.get(ScanResultRow, task_id)
     if row is None:
         return None
-    raw = row.result_json
+    return _scan_payload(row.result_json, row.summary_json)
+
+
+def _scan_payload(raw: Any, summary: Any) -> dict[str, Any]:
     if isinstance(raw, str):
-        data = _json.loads(raw)
+        data = json.loads(raw)
     elif isinstance(raw, dict):
         data = dict(raw)
     else:
         data = {}
-    sj = row.summary_json
-    if isinstance(sj, str):
-        data["summary"] = _json.loads(sj)
-    elif sj:
-        data["summary"] = sj
+    if isinstance(summary, str):
+        data["summary"] = json.loads(summary)
+    elif summary:
+        data["summary"] = summary
     return data
 
 
@@ -254,19 +255,28 @@ async def get_repair_plan_available(session: AsyncSession, task_id: str) -> bool
     return row is not None
 
 
-async def get_repair_plan(session: AsyncSession, task_id: str) -> dict[str, Any] | None:
-    import json as _json
-    row = await session.get(RepairResultRow, task_id)
+async def get_repair_sources(session: AsyncSession, task_id: str) -> dict[str, Any] | None:
+    """Read the scan payload and its assessment in one PostgreSQL statement."""
+    query = (
+        select(
+            ScanResultRow.result_json,
+            ScanResultRow.summary_json,
+            ScanResultRow.updated_at.label("scan_updated_at"),
+            AssessmentResultRow.assessment_json,
+            AssessmentResultRow.updated_at.label("assessment_updated_at"),
+            AssessmentResultRow.policy_version.label("assessment_policy_version"),
+            AssessmentResultRow.source_scan_updated_at,
+        )
+        .select_from(ScanResultRow)
+        .join(AssessmentResultRow, AssessmentResultRow.task_id == ScanResultRow.task_id)
+        .where(ScanResultRow.task_id == task_id)
+    )
+    row = (await session.execute(query)).mappings().one_or_none()
     if row is None:
         return None
-    raw = row.repair_json
-    if isinstance(raw, dict):
-        return dict(raw)
-    if raw is None:
-        return None
-    if isinstance(raw, str):
-        return _json.loads(raw)  # may raise; caller maps to domain error
-    return dict(raw)
+    data = dict(row)
+    data["scan_result"] = _scan_payload(data.pop("result_json"), data.pop("summary_json"))
+    return data
 
 
 async def get_repair_plan_with_columns(
@@ -290,6 +300,10 @@ async def get_repair_plan_with_columns(
     else:
         data = dict(raw)
     columns = {
+        "task_id": row.task_id,
+        "schema_version": row.schema_version,
+        "policy_version": row.policy_version,
+        "repair_scope": row.repair_scope,
         "plan_status": row.plan_status,
         "total_repair_groups": row.total_repair_groups,
         "blocking_repair_groups": row.blocking_repair_groups,
