@@ -9,19 +9,34 @@ VibeCheck uses a bounded PostgreSQL task queue. PostgreSQL transactions and
 | --- | --- |
 | API (`app.main:app`, role `api`) | Validate submissions, atomically admit tasks, request cancellation, serve persisted status and reports |
 | Worker (`app.worker:app`, role `worker`) | Claim jobs, renew leases, scan sources, publish reports, recover expired leases, clean temporary resources |
-| PostgreSQL | Durable task state, leases, concurrency limit, results |
+| PostgreSQL | Durable task state, leases, concurrency limit, encrypted task inputs, results |
 
-Production Compose runs the services separately on one Docker host. Both
-Python services verify the migrated schema at startup. A same-host private
-`tmpfs` volume holds staged uploads and task-scoped LLM overrides. Each
-worker has its own scratch space. The `combined` role runs the API and worker
-in one process for local development.
+Production Compose runs the services separately. Both Python services verify
+the migrated schema at startup. Each service has private scratch space and
+uses PostgreSQL to exchange task inputs. The `combined` role can run the API
+and worker in one process for local development.
 
 The worker exposes internal `/health`, `/ready` and `/metrics`. A database
 connection failure during a queue poll is retried. Once the connection is
-back, the worker can claim tasks and recover expired leases again. When the
-whole stack or host restarts, pending local uploads whose staged input was
-lost terminate with `UPLOAD_INPUT_EXPIRED`; completed reports persist.
+back, the worker can claim tasks and recover expired leases again. Pending
+uploads and completed reports survive service recreation as long as the
+PostgreSQL volume and task input key are retained.
+
+## Task input handoff
+
+- The API validates uploaded archives and folder paths before admission.
+- Validated entries are encrypted in bounded blocks with AES-256-GCM. Each
+  block binds the task ID, purpose and sequence position. The Worker verifies
+  the ordered stream and its end marker before scanning.
+- The input rows and task commit in one transaction. The deferred foreign key
+  lets uploads stream before taking the queue admission lock. A rejected
+  admission rolls back its input rows.
+- A retry builds a fresh scratch directory from the same stored input.
+  Completion, failure, cancellation and exhausted leases delete the encrypted
+  inputs in the transaction that changes the task status.
+- Claiming checks the expected handoff key. A worker with a different key
+  reports `key_mismatch` in readiness and leaves those tasks queued with their
+  retry budget intact.
 
 ## Status machine
 
@@ -103,7 +118,8 @@ completion (`mark_completed`):
 - Running match at submit: API returns the **existing** `task_id` (coalescing)
 - Local uploads and submissions with a complete user LLM configuration
   get fresh results. The database records the cache policy with
-  `allow_result_reuse`; the model settings live in process memory.
+  `allow_result_reuse`. The worker reads the task-specific model settings
+  from encrypted inputs when supplied.
 - `scanner_version` change invalidates reuse
 
 ## Task ownership (X-Submitter-Key)
@@ -171,10 +187,11 @@ worker releases the source after the task reaches a terminal state.
 
 ## BYOK (user LLM keys)
 
-- Credentials live **only in process memory** (`llm_user_config`)
-- Never written to the database, logs, traces, or metric labels
-- Cleared on task finish/fail/cancel and on process shutdown
-- Missing key after restart → LLM stage degrades to templates (`source=fallback`)
+- The database stores only authenticated ciphertext in encrypted handoff mode.
+  Local development can use `llm_user_config` in process memory.
+- Task credentials expire after four hours and are deleted at terminal status.
+- Opened credentials are processed in service memory. Logs and metric labels
+  exclude them.
 
 ## Report retention
 
@@ -222,14 +239,14 @@ GitHub more than needed for SHA resolution when a completed twin exists.
   `rowcount`.
 - **Runtime reaper**: dispatcher periodically calls
   `recover_expired_tasks_async()` (`LEASE_REAPER_SECONDS`, must be ≤ lease).
-- **Cleanup boundary**: VibeCheck-named directories under service scratch or
-  the shared upload root.
+- **Cleanup boundary**: task-owned encrypted rows and VibeCheck-named scratch
+  directories.
 - **Streaming download**: GitHub tarball uses `httpx.AsyncClient.stream()`.
 
 ## Deployment scope
 
-- Independently deployed API and workers on the same Docker host, with a
-  shared concurrency budget in PostgreSQL
+- Independently deployed API and workers with a shared database and
+  concurrency budget
 - **Multi-worker-safe database claiming** (`SKIP LOCKED` + lease fencing)
 - **Anonymous per-browser task ownership** (`X-Submitter-Key`); the browser
   must keep its key private

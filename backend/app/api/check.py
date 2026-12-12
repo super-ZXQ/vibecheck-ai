@@ -76,6 +76,7 @@ import uuid
 from fastapi import APIRouter, File, Form, Header, HTTPException, Request, UploadFile, status
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
 
@@ -108,7 +109,12 @@ from app.services.background_runner import (
     trigger_queue_processing,
 )
 from app.services.llm_service import get_llm_analysis_async
-from app.services.llm_user_config import TaskCredentialError, pop_user_config, store_user_config
+from app.services.llm_user_config import (
+    TaskCredentialError,
+    pop_user_config,
+    store_user_config,
+    validate_user_config,
+)
 from app.services.quality_service import (
     QualityReportInternalError,
     get_quality_report_async,
@@ -117,6 +123,7 @@ from app.services.scan_result_service import (
     SCHEMA_VERSION,
     get_scan_result_async,
 )
+from app.services.task_input_service import TaskInputError
 from app.services.task_manager import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -210,6 +217,15 @@ _SAFE_EMPTY_RESULT: dict = {
 
 # --- Routes ---
 
+def _prepare_task_credentials(
+    task_id: str, api_key: str | None, base_url: str | None, model: str | None,
+) -> tuple[dict[str, str] | None, bool]:
+    if settings.task_handoff_key is None:
+        return None, store_user_config(task_id, api_key, base_url, model)
+    config = validate_user_config(task_id, api_key, base_url, model)
+    return config, config is not None and all(config.values())
+
+
 @router.post("/api/check", response_model=CheckResponse, status_code=status.HTTP_202_ACCEPTED)
 async def create_check(
     request: CheckRequest,
@@ -243,7 +259,7 @@ async def create_check(
     submitter_key = submitter_key_for_create(x_submitter_key)
     task_id = str(uuid.uuid4())
     try:
-        has_override = store_user_config(task_id, x_llm_api_key, x_llm_base_url, x_llm_model)
+        config, has_override = _prepare_task_credentials(task_id, x_llm_api_key, x_llm_base_url, x_llm_model)
         task, created = await admit_repo_task_async(
             repo_info.url,
             repo_info.owner,
@@ -252,8 +268,9 @@ async def create_check(
             submitter_key=submitter_key,
             task_id=task_id,
             allow_result_reuse=not has_override,
+            task_credentials=config,
         )
-    except TaskCredentialError:
+    except (TaskCredentialError, TaskInputError, SQLAlchemyError):
         raise _handoff_unavailable() from None
     except QueueCapacityError:
         pop_user_config(task_id)
@@ -284,8 +301,7 @@ async def create_check(
 
 # --- Upload route ---
 # Local uploads (archive / folder) go through the same queue, pipeline and
-# result endpoints as GitHub submissions. The worker sees published inputs
-# through the shared staging mount or local scratch in combined mode.
+# result endpoints as GitHub submissions.
 
 
 def _handoff_unavailable() -> HTTPException:
@@ -372,29 +388,38 @@ async def create_upload_check(
         raise _handoff_unavailable() from None
 
     staged = upload_source_dir(task_id)
+    durable = settings.task_handoff_key is not None
     try:
-        store_user_config(task_id, x_llm_api_key, x_llm_base_url, x_llm_model)
+        config, _ = _prepare_task_credentials(task_id, x_llm_api_key, x_llm_base_url, x_llm_model)
+        async with asyncio.timeout(settings.extract_timeout):
+            task = await admit_upload_task_async(
+                repo_url=f"{LOCAL_UPLOAD_PREFIX}{task_id}",
+                owner="local",
+                repo_name="上传项目",
+                submitter_key=submitter_key,
+                task_id=task_id,
+                staged_source=staged if durable else None,
+                task_credentials=config,
+            )
     except TaskCredentialError:
         await asyncio.to_thread(cleanup_temp_dir, staged)
         raise _handoff_unavailable() from None
-
-    # Keep staged input when the commit outcome is unknown. The worker
-    # protects committed inputs, and the maintenance loop removes orphans.
-    try:
-        task = await admit_upload_task_async(
-            repo_url=f"{LOCAL_UPLOAD_PREFIX}{task_id}",
-            owner="local",
-            repo_name="上传项目",
-            submitter_key=submitter_key,
-            task_id=task_id,
-        )
     except QueueCapacityError:
         pop_user_config(task_id)
-        await asyncio.to_thread(cleanup_temp_dir, staged)
+        if not durable:
+            await asyncio.to_thread(cleanup_temp_dir, staged)
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={"error_code": QUEUE_FULL, "error_message": get_error_message(QUEUE_FULL)},
         ) from None
+    except (TimeoutError, OSError, SQLAlchemyError, TaskInputError) as error:
+        logger.warning("Could not publish task upload: %s", type(error).__name__)
+        raise _handoff_unavailable() from None
+    finally:
+        # In database mode an unknown commit outcome is still safe to clean up
+        # locally: a committed task has its own copy in the same transaction.
+        if durable:
+            await asyncio.to_thread(cleanup_temp_dir, staged)
 
     await trigger_queue_processing()
 

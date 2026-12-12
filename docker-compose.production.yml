@@ -12,7 +12,7 @@ x-python-runtime: &python-runtime
     PRODUCTION_CONFIG_CONFIRMED: "true"
     DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-vibecheck}"
     TMP_DIR: /tmp/vibecheck
-    TASK_HANDOFF_DIR: /run/vibecheck-handoff
+    TASK_HANDOFF_KEY: "${TASK_HANDOFF_KEY:?set TASK_HANDOFF_KEY}"
     CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:?set CORS_ALLOWED_ORIGINS}"
     TRUSTED_HOSTS: "${TRUSTED_HOSTS:?set TRUSTED_HOSTS}"
     MAX_SINGLE_FILE_SIZE: "${MAX_SINGLE_FILE_SIZE:-26214400}"
@@ -20,11 +20,9 @@ x-python-runtime: &python-runtime
   depends_on:
     postgres:
       condition: service_healthy
-  volumes:
-    - task_handoff:/run/vibecheck-handoff
   read_only: true
   tmpfs:
-    - /tmp:size=${BACKEND_TMPFS_SIZE:-320m},mode=1777
+    - /tmp:size=${BACKEND_TMPFS_SIZE:-640m},mode=1777
   cap_drop:
     - ALL
   security_opt:
@@ -131,9 +129,3 @@ services:
 
 volumes:
   postgres_data:
-  task_handoff:
-    driver: local
-    driver_opts:
-      type: tmpfs
-      device: tmpfs
-      o: "size=${TASK_HANDOFF_TMPFS_SIZE:-320m},uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec"

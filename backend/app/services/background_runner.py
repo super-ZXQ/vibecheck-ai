@@ -34,6 +34,8 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from app.core.config import settings
 from app.core.error_codes import (
     ASSESSMENT_INTERNAL_ERROR,
@@ -57,6 +59,7 @@ from app.core.error_codes import (
     SCAN_RESULT_PERSIST_FAILED,
     SCAN_RESULT_TOO_LARGE,
     SCAN_TIMEOUT,
+    TASK_HANDOFF_UNAVAILABLE,
     TEMP_STORAGE_EXHAUSTED,
     UNSAFE_ARCHIVE,
     UPLOAD_INPUT_EXPIRED,
@@ -90,7 +93,7 @@ from app.services.cleanup_service import (
     cleanup_stale_temp_files_async,
 )
 from app.services.llm_service import generate_and_save_llm_analysis
-from app.services.llm_user_config import get_user_config, pop_user_config
+from app.services.llm_user_config import pop_user_config
 from app.services.quality_service import run_quality_checks
 from app.services.repair_service import (
     RepairPlanInternalError,
@@ -112,6 +115,11 @@ from app.services.task_errors import (
 )
 from app.services.task_errors import (
     TEMP_STORAGE_EXHAUSTED as CAT_TEMP_STORAGE,
+)
+from app.services.task_input_service import (
+    TaskInputError,
+    load_task_credentials,
+    restore_task_upload,
 )
 from app.services.task_manager import (
     STAGE_ANALYZING,
@@ -636,6 +644,21 @@ async def _prepare_source(
         return await _download_and_extract(task.id, task.repo_url, artifacts, claim_token)
 
     await _mark_running_owned(task.id, STAGE_EXTRACTING, 50, claim_token)
+    if settings.task_handoff_key is not None:
+        try:
+            artifacts.extracted = prepare_extract_dest(settings.tmp_dir)
+            async with asyncio.timeout(settings.extract_timeout):
+                if await restore_task_upload(task.id, artifacts.extracted):
+                    return await asyncio.to_thread(_stat_directory, artifacts.extracted)
+        except (OSError, SQLAlchemyError, TaskInputError, TimeoutError) as error:
+            logger.warning("Could not restore upload for task %s: %s", task.id, type(error).__name__)
+            code = EXTRACT_TIMEOUT if isinstance(error, TimeoutError) else TASK_HANDOFF_UNAVAILABLE
+            await fail_or_retry_async(
+                task.id, code, get_error_message(code),
+                failure_category="INTERNAL_TRANSIENT", worker_id=claim_token,
+            )
+            return None
+
     source = upload_source_dir(task.id)
     if not source.is_dir():
         logger.warning("Upload source directory missing for task %s", task.id)
@@ -724,17 +747,15 @@ async def _check_quality(task: TaskRecord, source_path: Path, claim_token: str |
     await _mark_running_owned(task_id, STAGE_QUALITY_CHECKS, 85, claim_token)
     quality_started = time.monotonic()
     try:
-        await asyncio.wait_for(
-            run_quality_checks(
+        async with asyncio.timeout(settings.quality_check_timeout + 5):
+            await run_quality_checks(
                 task_id,
                 source_path,
                 cancel_check=_get_cancel_event(task_id).is_set,
                 scanner_version=task.scanner_version,
-                llm_user_config=get_user_config(task_id),
+                llm_user_config=await load_task_credentials(task_id),
                 claim_token=claim_token,
-            ),
-            timeout=settings.quality_check_timeout + 5,
-        )
+            )
         metrics_mod.observe(
             "vibecheck_stage_duration_seconds",
             time.monotonic() - quality_started,
@@ -752,18 +773,16 @@ async def _check_quality(task: TaskRecord, source_path: Path, claim_token: str |
 async def _analyze_llm(task_id: str, claim_token: str | None) -> None:
     # --- Stage 7: LLM analysis (NON-BLOCKING) ---
     await _mark_running_owned(task_id, STAGE_ANALYZING, 97, claim_token)
-    user_llm_config = get_user_config(task_id)
     try:
-        await asyncio.wait_for(
-            asyncio.to_thread(
+        async with asyncio.timeout(settings.llm_analysis_timeout):
+            user_llm_config = await load_task_credentials(task_id)
+            await asyncio.to_thread(
                 publish_for_attempt,
                 task_id,
                 claim_token,
                 generate_and_save_llm_analysis,
                 user_llm_config,
-            ),
-            timeout=settings.llm_analysis_timeout,
-        )
+            )
     except TimeoutError:
         logger.warning(
             "LLM analysis timed out for task %s (non-blocking)", task_id

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -18,6 +19,14 @@ def upload_root() -> Path:
 def credential_root() -> Path | None:
     handoff = settings.task_handoff_dir
     return handoff / "credentials" if handoff is not None else None
+
+
+def configured_handoff_key_id() -> str | None:
+    """Identify which tasks this process can open without exposing its key."""
+    key = settings.task_handoff_key
+    if key is None:
+        return None
+    return hashlib.sha256(bytes.fromhex(key.get_secret_value())).hexdigest()
 
 
 def _memory_mount(path: Path) -> bool:

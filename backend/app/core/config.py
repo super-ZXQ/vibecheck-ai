@@ -4,11 +4,12 @@ Sensitive values (GitHub Token, LLM API Key) are read from environment variables
 and NEVER hardcoded. This module is the single source of truth for all limits.
 """
 
+import re
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlsplit
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 # Credentials that only ever exist as development defaults or documented
@@ -56,6 +57,7 @@ class Settings(BaseSettings):
     production_config_confirmed: bool = False
     task_service_role: Literal["combined", "api", "worker"] = "combined"
     task_handoff_dir: Path | None = None
+    task_handoff_key: SecretStr | None = None
 
     # --- GitHub download ---
     github_token: str | None = None  # Optional, read from env GITHUB_TOKEN
@@ -373,10 +375,12 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_task_service_role(self) -> "Settings":
-        if self.task_service_role != "combined" and self.task_handoff_dir is None:
-            raise ValueError("split task services require task_handoff_dir")
+        if self.task_service_role != "combined" and self.task_handoff_key is None and self.task_handoff_dir is None:
+            raise ValueError("split task services require task_handoff_key or task_handoff_dir")
         if self.task_handoff_dir is not None and not self.task_handoff_dir.is_absolute():
             raise ValueError("task_handoff_dir must be an absolute path")
+        if self.task_handoff_key is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", self.task_handoff_key.get_secret_value()):
+            raise ValueError("task_handoff_key must contain 64 hexadecimal characters")
         return self
 
     @model_validator(mode="after")

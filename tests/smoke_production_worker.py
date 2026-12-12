@@ -1,5 +1,7 @@
 """Verify a running production Compose stack with a synthetic ZIP upload."""
 
+from __future__ import annotations
+
 import io
 import json
 import os
@@ -13,6 +15,7 @@ from urllib.request import Request, urlopen
 
 API = f"http://127.0.0.1:{os.getenv('BACKEND_PORT', '8000')}"
 COMPOSE = ["docker", "compose", "-f", "docker-compose.production.yml", *sys.argv[1:]]
+CREDENTIAL_FIXTURE = "synthetic-task-credential"
 
 
 def compose(*args: str) -> None:
@@ -25,7 +28,7 @@ def get_json(path: str, key: str) -> dict:
         return json.load(response)
 
 
-def submit_upload(key: str, source: str) -> str:
+def submit_upload(key: str, source: str, credential: str | None = None) -> str:
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as project:
         project.writestr("demo/check.py", source)
@@ -35,10 +38,14 @@ def submit_upload(key: str, source: str) -> str:
         'Content-Disposition: form-data; name="file"; filename="demo.zip"\r\n'
         "Content-Type: application/zip\r\n\r\n"
     ).encode() + archive.getvalue() + f"\r\n--{boundary}--\r\n".encode()
-    request = Request(API + "/api/check/upload", data=body, headers={
+    headers = {
         "Content-Type": f"multipart/form-data; boundary={boundary}",
         "X-Submitter-Key": key,
-    })
+    }
+    if credential is not None:
+        # A partial override can verify storage without making an LLM request.
+        headers["X-LLM-API-KEY"] = credential
+    request = Request(API + "/api/check/upload", data=body, headers=headers)
     with urlopen(request, timeout=10) as response:
         assert response.status == 202
         task = json.load(response)
@@ -95,20 +102,64 @@ with urlopen('http://127.0.0.1:8001/health', timeout=5) as response:
     assert report["blocks"]["source_quality"]["items"] == []
 
 
-def main() -> None:
-    key = uuid.uuid4().hex + uuid.uuid4().hex
-    compose("pause", "worker")
+def verify_pending_inputs(task_id: str) -> None:
+    compose("run", "--rm", "--no-deps", "worker", "python", "-c", """
+import asyncio
+import secrets
+import sys
+
+from pydantic import SecretStr
+from sqlalchemy import select
+
+from app.core.config import settings
+from app.db.models import TaskInputRow
+from app.db.session import get_session_factory
+from app.services.task_input_service import load_task_credentials
+from app.services.task_manager import claim_next_pending_async, has_incompatible_task_inputs_async
+
+async def main():
+    task_id, credential = sys.argv[1:]
+    async with get_session_factory()() as session:
+        rows = await session.scalars(
+            select(TaskInputRow.ciphertext).where(TaskInputRow.task_id == task_id)
+        )
+        parts = list(rows)
+    assert len(parts) > 2
+    assert all(credential.encode() not in part and b"positive only" not in part for part in parts)
+    assert await load_task_credentials(task_id) == {"api_key": credential, "base_url": "", "model": ""}
+    settings.task_handoff_key = SecretStr(secrets.token_hex(32))
+    assert await has_incompatible_task_inputs_async()
+    assert await claim_next_pending_async("mismatched-key-smoke") is None
+
+asyncio.run(main())
+""", task_id, CREDENTIAL_FIXTURE)
+
+
+def verify_recreated_services(key: str) -> str:
+    compose("stop", "--timeout", "2", "worker")
     try:
         task_id = submit_upload(
-            key, 'def check(order):\n    assert (order > 0, "positive only")\nlimits = {(-1, "eu"): 1, (-1, "eu"): 2}\n',
+            key,
+            'def check(order):\n    assert (order > 0, "positive only")\n'
+            'limits = {(-1, "eu"): 1, (-1, "eu"): 2}\n',
+            CREDENTIAL_FIXTURE,
         )
         path = f"/api/check/{task_id}"
         assert get_json(path, key)["status"] == "pending"
-        compose("restart", "backend")
+        compose("rm", "--stop", "--force", "worker", "backend", "postgres")
+        compose("up", "-d", "--wait", "--wait-timeout", "35", "backend")
         wait_for_readiness(key)
         assert get_json(path, key)["status"] == "pending"
+        verify_pending_inputs(task_id)
     finally:
-        compose("unpause", "worker")
+        compose("up", "-d", "--wait", "--wait-timeout", "35", "worker")
+    return path
+
+
+def main() -> None:
+    key = uuid.uuid4().hex + uuid.uuid4().hex
+    path = verify_recreated_services(key)
+    task_id = path.rsplit("/", 1)[-1]
 
     report = wait_for_report(path, key)
     defects = report["blocks"]["source_quality"]["items"]
@@ -125,13 +176,14 @@ def main() -> None:
     else:
         raise AssertionError("Task was visible to a different submitter")
 
-    compose(
-        "exec", "-T", "worker", "sh", "-ec",
-        'for attempt in $(seq 1 15); do [ -e "$1" ] || exit 0; sleep 1; done; exit 1',
-        "check-cleanup", f"/run/vibecheck-handoff/uploads/upload-{task_id}",
-    )
+    count = subprocess.check_output([
+        *COMPOSE, "exec", "-T", "postgres", "sh", "-ec",
+        'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "$1"',
+        "verify-cleanup", f"SELECT count(*) FROM task_inputs WHERE task_id = '{task_id}'",
+    ], text=True, timeout=10).strip()
+    assert count == "0"
     verify_database_restart(key)
-    print("Worker completed uploads after API and PostgreSQL restarts; reports, ownership and cleanup verified.")
+    print("Queued input survived API, Worker and PostgreSQL recreation; encryption, reports and cleanup verified.")
 
 
 if __name__ == "__main__":

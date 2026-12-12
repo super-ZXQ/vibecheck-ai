@@ -36,6 +36,7 @@ from app.db.models import (
     QualityCheckResultRow,
     RepairResultRow,
     ScanResultRow,
+    TaskInputRow,
     TaskRow,
 )
 from app.db.repositories.tasks import STATUS_PENDING, STATUS_RUNNING, TERMINAL_STATUSES
@@ -140,7 +141,7 @@ def _onerror_log(func, path, exc_info):
 
 
 async def cleanup_stale_temp_files_async() -> int:
-    """Keep uploaded sources for all pending and running attempts."""
+    """Expire credentials and release old scratch files after checking tasks."""
     async with get_session_factory()() as session:
         active_upload_ids = await session.scalars(
             select(TaskRow.id).where(
@@ -149,6 +150,8 @@ async def cleanup_stale_temp_files_async() -> int:
             )
         )
         protected = frozenset(active_upload_ids)
+        await session.execute(delete(TaskInputRow).where(TaskInputRow.expires_at <= datetime.now(timezone.utc)))
+        await session.commit()
     return await asyncio.to_thread(cleanup_residual_temp_files, protected)
 
 

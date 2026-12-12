@@ -20,7 +20,7 @@ from app.core.task_handoff import credential_root
 logger = logging.getLogger(__name__)
 
 # Safety net: drop entries older than this even if the task never finishes.
-_USER_CONFIG_TTL_SECONDS = 4 * 3600
+USER_CONFIG_TTL_SECONDS = 4 * 3600
 
 # --- Validation limits ---
 _MAX_API_KEY_CHARS = 1000
@@ -75,7 +75,7 @@ def _write_shared_config(root: Path, task_id: str, config: dict[str, str]) -> No
 def _read_shared_config(path: Path) -> dict[str, str] | None:
     try:
         with path.open("rb") as stream:
-            if time.time() - os.fstat(stream.fileno()).st_mtime > _USER_CONFIG_TTL_SECONDS:
+            if time.time() - os.fstat(stream.fileno()).st_mtime > USER_CONFIG_TTL_SECONDS:
                 return None
             value = json.loads(stream.read(16_384))
         fields = ("api_key", "base_url", "model")
@@ -95,7 +95,7 @@ def prune_shared_credentials() -> int:
     for pattern in ("*.json", ".credential-*"):
         for path in root.glob(pattern):
             try:
-                if time.time() - path.lstat().st_mtime > _USER_CONFIG_TTL_SECONDS:
+                if time.time() - path.lstat().st_mtime > USER_CONFIG_TTL_SECONDS:
                     path.unlink()
                 elif pattern == "*.json":
                     live += 1
@@ -110,7 +110,7 @@ def _prune_locked() -> None:
     expired = [
         task_id
         for task_id, cfg in _STORE.items()
-        if now - cfg["_created"] > _USER_CONFIG_TTL_SECONDS
+        if now - cfg["_created"] > USER_CONFIG_TTL_SECONDS
     ]
     for task_id in expired:
         del _STORE[task_id]
@@ -175,35 +175,39 @@ def resolve_public_addresses(raw: str) -> tuple[str, ...]:
     return tuple(addresses)
 
 
+def validate_user_config(
+    task_id: str,
+    api_key: str | None,
+    base_url: str | None,
+    model: str | None,
+) -> dict[str, str] | None:
+    """Normalize the headers and accept only the fields allowed for tasks."""
+    api_key = (api_key or "").strip()
+    base_url = (base_url or "").strip()
+    model = (model or "").strip()
+
+    if not (api_key or base_url or model):
+        return None
+    if len(api_key) > _MAX_API_KEY_CHARS or len(model) > _MAX_MODEL_CHARS:
+        logger.warning("User LLM config rejected for task %s", task_id)
+        return None
+    if base_url and not _valid_base_url(base_url):
+        logger.warning("User LLM base URL rejected for task %s", task_id)
+        return None
+
+    return {"api_key": api_key, "base_url": base_url, "model": model}
+
+
 def store_user_config(
     task_id: str,
     api_key: str | None,
     base_url: str | None,
     model: str | None,
 ) -> bool:
-    """Bind a caller-supplied LLM config to a task.
-
-    Only stores entries that are both non-empty AND pass validation.
-    A fully invalid config is ignored (the task falls back to the
-    server-side settings, never fails).
-
-    Return whether a complete override was stored. Partial entries can be
-    looked up by existing callers and never override the server settings.
-    """
-    api_key = (api_key or "").strip()
-    base_url = (base_url or "").strip()
-    model = (model or "").strip()
-
-    if not (api_key or base_url or model):
+    """Stage a local override and return whether all its fields are present."""
+    config = validate_user_config(task_id, api_key, base_url, model)
+    if config is None:
         return False
-    if len(api_key) > _MAX_API_KEY_CHARS or len(model) > _MAX_MODEL_CHARS:
-        logger.warning("User LLM config rejected for task %s", task_id)
-        return False
-    if base_url and not _valid_base_url(base_url):
-        logger.warning("User LLM base URL rejected for task %s", task_id)
-        return False
-
-    config = {"api_key": api_key, "base_url": base_url, "model": model}
     root = credential_root()
     if root is not None:
         _write_shared_config(root, task_id, config)
@@ -211,7 +215,7 @@ def store_user_config(
         with _LOCK:
             _prune_locked()
             _STORE[task_id] = {**config, "_created": time.monotonic()}
-    return bool(api_key and base_url and model)
+    return all(config.values())
 
 
 def get_user_config(task_id: str) -> dict | None:

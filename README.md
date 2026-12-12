@@ -72,7 +72,7 @@ Retry / Recovery / Cancel / Dedup
 - **multi-worker-safe database task claiming**（PostgreSQL `SKIP LOCKED` + lease fencing）
 - 有界并发、原子领取、lease/心跳/恢复、有界重试、去重、取消、Prometheus
 - **Alembic** 管理生产 Schema，API 与 Worker 启动时分别验证迁移结果
-- 用户自带的 LLM 配置和上传源码通过同机私有 `tmpfs` 交接，任务状态和报告保存在 PostgreSQL
+- 上传源码和任务级 LLM 配置加密后与任务一同写入 PostgreSQL，API 和 Worker 各用独立的临时目录
 
 ### 数据库与任务配置
 
@@ -134,7 +134,8 @@ Next.js 开发服务器。
 ```bash
 # 1. 复制并检查公开地址、CORS 与 Host 白名单
 cp production.env.example production.env
-# 编辑 production.env，替换 PostgreSQL 占位密码
+# 编辑 production.env，替换 PostgreSQL 占位密码并填入生成的 TASK_HANDOFF_KEY
+python3 -c 'import secrets; print(secrets.token_hex(32))'
 
 # 2. 启动 PostgreSQL，等待数据库就绪
 docker compose \
@@ -163,15 +164,17 @@ curl http://localhost:3000/health
 `TRUSTED_HOSTS`。不得删除 `127.0.0.1`，否则后端会在启动时拒绝配置，容器
 健康检查也无法通过。
 
-API 由 `app.main:app` 提供公开端点。Worker 由 `app.worker:app` 启动，容器内部提供 `/health`、`/ready`、`/metrics`，端口仅供容器网络访问。部署目标为单台 Docker 主机，可按需用 `--scale worker=N` 运行多个 Worker，所有实例共用 PostgreSQL 的 `MAX_RUNNING_TASKS` 并发上限。
+API 由 `app.main:app` 提供公开端点。Worker 由 `app.worker:app` 启动，容器内部提供 `/health`、`/ready`、`/metrics`，端口仅供容器网络访问。Compose 可用 `--scale worker=N` 启动多个 Worker，共用 PostgreSQL 的 `MAX_RUNNING_TASKS` 并发上限。独立部署的服务需连接同一数据库并使用同一个 `TASK_HANDOFF_KEY`。
 
-API 和每个 Worker 分别拥有内存中的 `/tmp`，由 `BACKEND_TMPFS_SIZE` 配置，默认 `320m`。Worker 的容量应覆盖同时处理的下载压缩包（每个最多 50 MB）、解压内容（每个最多 200 MB）及运行开销。API 使用独立的上传缓冲区。
+API 和每个 Worker 分别拥有内存中的 `/tmp`，由 `BACKEND_TMPFS_SIZE` 配置，默认 `640m`。Worker 的容量应覆盖同时处理的下载压缩包（每个最多 50 MB）、解压内容（每个最多 200 MB）及运行开销。API 的容量应覆盖并发上传的缓冲和临时解压内容。
 
 单个仓库文件的解压上限默认为 25 MB，可通过 `MAX_SINGLE_FILE_SIZE` 下调或
 上调，但硬上限为 50 MB。超过独立 1 MB 扫描上限的文件只会安全解压并记录为
 跳过，不会读入规则扫描；压缩包 50 MB 与解压总量 200 MB 的限制保持不变。
 
-API 校验上传后将解压内容发布到同机的私有共享内存卷，容量由 `TASK_HANDOFF_TMPFS_SIZE` 配置，默认 `320m`。按同时排队、接收和执行的上传总量预留容量。任务结束后清理暂存内容。只重启一个服务且另一服务仍挂载内存卷时，待处理上传仍可读取。整个栈停机或宿主机重启会清空内存卷，未处理的本地上传将显示 `UPLOAD_INPUT_EXPIRED`，需要重新上传。已保存的报告仍可查询。
+API 校验上传后按块加密源码，和任务记录一起提交。Worker 从数据库恢复源码，重试期间保留暂存，任务进入终态时在同一事务中删除暂存记录。保留 PostgreSQL 数据卷和交接密钥时，API、Worker 和数据库容器重建后仍能处理已接收的上传。数据库容量应覆盖排队和执行中上传的总大小以及 PostgreSQL 的 WAL 开销。
+
+从共享内存卷版本升级时，先处理旧版本队列中的本地上传，再停止旧 API 和 Worker，应用 `0007_task_inputs` 迁移后启动新服务。[生产部署说明](docs/PUBLIC_DEPLOYMENT.md)
 
 生产响应会发送 HSTS 头，但浏览器只会在服务经过 HTTPS 反向代理访问时执行
 HSTS；本机 HTTP 验收仅用于确认响应头存在，不能替代真实 TLS 部署验证。
@@ -332,7 +335,7 @@ pytest -v
 
 ## 安全设计
 
-- 敏感信息仅在 VibeCheck 服务端隔离临时目录内处理，不发送第三方 LLM，不保存完整原文，任务结束后删除临时文件。
+- 生产上传内容只在服务私有临时目录中以明文处理，任务交接在 PostgreSQL 中使用加密暂存。LLM 分析使用脱敏结果，任务结束时删除暂存记录并清理临时文件。
 - 所有密钥检测测试使用无权限合成测试字符串，不使用任何真实有效密钥。
 - 安全下载仅接受 github.com 标准地址，跳转白名单仅 github.com 与 codeload.github.com。
 - 解压时拒绝路径穿越、符号链接、硬链接、设备文件、FIFO、Socket 及异常路径。

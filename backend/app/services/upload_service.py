@@ -9,8 +9,8 @@ Two accepted shapes (backend is authoritative; frontend convenience only):
   (browser ``webkitRelativePath``). Every relative path is validated with
   the tarball member-name validator and the tree is rebuilt on disk.
 
-All content is staged in the upload root (tmpfs in production). The worker
-removes the source after the task finishes. The database stores only metadata.
+Incoming content is validated in private scratch. Admission publishes the
+validated tree to task storage, and terminal transitions release it.
 
 Security:
 - Never executes any uploaded code.
@@ -73,7 +73,7 @@ def upload_source_dir(task_id: str) -> Path:
 
 
 async def stage_upload(task_id: str, mode: str, files: list[UploadFile]) -> None:
-    """Validate the source and publish it atomically on the handoff mount."""
+    """Validate the source and publish the complete local staging directory."""
     temporary = prepare_extract_dest(upload_root())
     try:
         if mode == "archive" and len(files) == 1:

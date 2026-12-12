@@ -14,6 +14,7 @@ from app.db.database import init_db_async
 from app.db.session import check_database_ready, dispose_engine
 from app.services import metrics
 from app.services.background_runner import dispatcher_running
+from app.services.task_manager import has_incompatible_task_inputs_async
 from app.services.task_runtime import task_execution
 
 
@@ -45,6 +46,8 @@ async def ready() -> JSONResponse:
         return JSONResponse({"status": "not_ready"}, status_code=503)
     try:
         await check_database_ready()
+        if await has_incompatible_task_inputs_async():
+            return JSONResponse({"status": "not_ready", "task_handoff": "key_mismatch"}, status_code=503)
     except Exception:
         return JSONResponse({"status": "not_ready"}, status_code=503)
     return JSONResponse({"status": "ready"})

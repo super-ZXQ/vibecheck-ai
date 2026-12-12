@@ -54,7 +54,7 @@ def _build(*, pooled: bool) -> tuple[AsyncEngine, async_sessionmaker[AsyncSessio
     from sqlalchemy.pool import NullPool
 
     url = _database_url()
-    kwargs: dict = {"echo": False}
+    kwargs: dict = {"echo": False, "hide_parameters": True}
     if pooled and settings.app_env != "test" and not url.startswith("sqlite"):
         # Production/demo pool settings — env-overridable, modest defaults.
         kwargs.update(

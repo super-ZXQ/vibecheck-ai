@@ -52,6 +52,12 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Generate the task input key for this run
+        run: |
+          handoff_key="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          echo "::add-mask::$handoff_key"
+          printf 'TASK_HANDOFF_KEY=%s\n' "$handoff_key" >> "$GITHUB_ENV"
+
       - name: Validate production Compose configuration
         run: docker compose -f docker-compose.production.yml config --quiet
 
@@ -104,15 +110,11 @@ jobs:
           backend_id="$(docker compose -f docker-compose.production.yml ps -q backend)"
           worker_id="$(docker compose -f docker-compose.production.yml ps -q worker)"
           test "$(docker inspect --format='{{len .HostConfig.PortBindings}}' "$worker_id")" == "0"
-          for service in backend worker; do
+          for container_id in "$backend_id" "$worker_id"; do
             test "$(
-              docker compose -f docker-compose.production.yml exec -T "$service" \
-                stat -f -c '%T' /run/vibecheck-handoff
-            )" == "tmpfs"
-            test "$(
-              docker compose -f docker-compose.production.yml exec -T "$service" \
-                stat -c '%a' /run/vibecheck-handoff
-            )" == "700"
+              docker inspect --format='{{range .Mounts}}{{if ne .Type "tmpfs"}}{{println .Destination}}{{end}}{{end}}' \
+                "$container_id"
+            )" == ""
           done
 
           tmpfs_options="$(
@@ -289,7 +291,7 @@ jobs:
             exit 1
           fi
 
-      - name: Verify cross-service upload and report after API restart
+      - name: Verify queued upload and reports after service recreation
         run: python3 tests/smoke_production_worker.py
 
       - name: Show production logs on failure

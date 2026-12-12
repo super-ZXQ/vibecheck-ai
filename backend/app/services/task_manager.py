@@ -11,12 +11,14 @@ import concurrent.futures
 import logging
 from collections.abc import Coroutine
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, TypeVar
 
 from app.core.config import settings
 from app.core.error_codes import get_error_message
 from app.core.scanner_version import SCANNER_VERSION
 from app.core.task_access import hash_submitter_key
+from app.core.task_handoff import configured_handoff_key_id
 from app.db.repositories import results as result_repo
 from app.db.repositories import tasks as task_repo
 from app.db.repositories.tasks import (
@@ -38,6 +40,7 @@ from app.db.repositories.tasks import (
 )
 from app.db.session import get_session_factory
 from app.services import metrics as metrics_mod
+from app.services.task_input_service import add_task_credentials, store_task_upload
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +57,7 @@ async def admit_repo_task_async(
     submitter_key: str | None = None,
     task_id: str | None = None,
     allow_result_reuse: bool = True,
+    task_credentials: dict[str, str] | None = None,
 ) -> tuple[TaskRecord, bool]:
     """Async admission wrapper for API routes."""
     factory = get_session_factory()
@@ -69,7 +73,10 @@ async def admit_repo_task_async(
                 submitter_key=submitter_key,
                 task_id=task_id,
                 allow_result_reuse=allow_result_reuse,
+                handoff_key_id=configured_handoff_key_id() if task_credentials is not None else None,
             )
+            if created and task_credentials is not None:
+                add_task_credentials(session, task.id, task_credentials)
             await session.commit()
             return task, created
         except QueueCapacityError:
@@ -107,10 +114,21 @@ async def admit_upload_task_async(
     max_attempts: int | None = None,
     submitter_key: str | None = None,
     task_id: str | None = None,
+    staged_source: Path | None = None,
+    task_credentials: dict[str, str] | None = None,
 ) -> TaskRecord:
     factory = get_session_factory()
     async with factory() as session:
         try:
+            key_id = configured_handoff_key_id() if staged_source is not None or task_credentials is not None else None
+            if staged_source is not None:
+                if task_id is None:
+                    raise ValueError("Staged uploads require an assigned task ID")
+                if await task_repo.get_pending_count(session) >= settings.max_pending_tasks:
+                    raise QueueCapacityError("pending task queue is full")
+                # The deferred foreign key permits streaming before the queue
+                # capacity lock. The upload and its task still commit together.
+                await store_task_upload(session, task_id, staged_source)
             task = await task_repo.admit_upload_task(
                 session,
                 repo_url,
@@ -119,7 +137,10 @@ async def admit_upload_task_async(
                 max_attempts=max_attempts,
                 submitter_key=submitter_key,
                 task_id=task_id,
+                handoff_key_id=key_id,
             )
+            if task_credentials is not None:
+                add_task_credentials(session, task.id, task_credentials)
             await session.commit()
             return task
         except QueueCapacityError:
@@ -265,6 +286,10 @@ async def create_task_async(
 
 async def get_task_async(task_id: str) -> TaskRecord | None:
     return await _with_session(task_repo.get_task, task_id)
+
+
+async def has_incompatible_task_inputs_async() -> bool:
+    return await _with_session(task_repo.has_incompatible_task_inputs)
 
 
 async def claim_next_pending_async(worker_id: str) -> TaskRecord | None:

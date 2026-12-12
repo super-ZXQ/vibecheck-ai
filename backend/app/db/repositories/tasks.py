@@ -15,14 +15,15 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.error_codes import DEAD_TASK, TASK_CANCELLED, get_error_message
 from app.core.scanner_version import SCANNER_VERSION
 from app.core.task_access import hash_submitter_key
-from app.db.models import TaskRow
+from app.core.task_handoff import configured_handoff_key_id
+from app.db.models import TaskInputRow, TaskRow
 from app.services import metrics as metrics_mod
 from app.services.task_errors import category_for_error_code, decide_retry
 
@@ -265,7 +266,29 @@ def _claimable_filter(now: datetime):
         TaskRow.status == STATUS_PENDING,
         TaskRow.cancelled_at.is_(None),
         or_(TaskRow.next_attempt_at.is_(None), TaskRow.next_attempt_at <= now),
+        or_(TaskRow.handoff_key_id.is_(None), TaskRow.handoff_key_id == configured_handoff_key_id()),
     )
+
+
+async def _find_active_repo_submission(
+    session: AsyncSession, coalesce_key: str, normalized_repo: str, version: str, submitter_key: str | None,
+) -> TaskRow | None:
+    current = await session.execute(select(TaskRow).where(
+        TaskRow.deduplication_key == coalesce_key,
+        TaskRow.status.in_((STATUS_PENDING, STATUS_RUNNING)),
+    ))
+    existing = current.scalars().first()
+    if existing is not None:
+        return existing
+
+    # Match active tasks written before the coalescing key was introduced.
+    candidates = await session.scalars(select(TaskRow).where(
+        TaskRow.status.in_((STATUS_PENDING, STATUS_RUNNING)),
+        TaskRow.scanner_version == version,
+        TaskRow.allow_result_reuse.is_(True),
+        _same_submitter_filter(submitter_key),
+    ))
+    return next((row for row in candidates if normalize_repo_url(row.repo_url) == normalized_repo), None)
 
 
 async def admit_repo_task(
@@ -279,6 +302,7 @@ async def admit_repo_task(
     submitter_key: str | None = None,
     task_id: str | None = None,
     allow_result_reuse: bool = True,
+    handoff_key_id: str | None = None,
 ) -> tuple[TaskRecord, bool]:
     """Atomic coalesce-or-create for public repository tasks.
 
@@ -302,27 +326,9 @@ async def admit_repo_task(
     coalesce_key = None
     if allow_result_reuse:
         coalesce_key = f"{normalized}|active|{version}|{_admission_scope(submitter_key)}"
-        result = await session.execute(
-            select(TaskRow).where(
-                TaskRow.deduplication_key == coalesce_key,
-                TaskRow.status.in_((STATUS_PENDING, STATUS_RUNNING)),
-            )
-        )
-        existing = result.scalars().first()
+        existing = await _find_active_repo_submission(session, coalesce_key, normalized, version, submitter_key)
         if existing is not None:
             return TaskRecord.from_row(existing), False
-        # Fallback for active tasks written before the coalescing key.
-        result = await session.execute(
-            select(TaskRow).where(
-                TaskRow.status.in_((STATUS_PENDING, STATUS_RUNNING)),
-                TaskRow.scanner_version == version,
-                TaskRow.allow_result_reuse.is_(True),
-                _same_submitter_filter(submitter_key),
-            )
-        )
-        for row in result.scalars():
-            if normalize_repo_url(row.repo_url) == normalized:
-                return TaskRecord.from_row(row), False
 
     pending = await session.execute(
         select(func.count()).select_from(TaskRow).where(TaskRow.status == STATUS_PENDING)
@@ -347,6 +353,7 @@ async def admit_repo_task(
         deduplication_key=coalesce_key,
         submitter_key=submitter_key,
         allow_result_reuse=allow_result_reuse,
+        handoff_key_id=handoff_key_id,
     )
     try:
         session.add(row)
@@ -378,6 +385,7 @@ async def admit_upload_task(
     max_attempts: int | None = None,
     submitter_key: str | None = None,
     task_id: str | None = None,
+    handoff_key_id: str | None = None,
 ) -> TaskRecord:
     submitter_key = _owner_digest(submitter_key)
     now = utc_now()
@@ -403,10 +411,23 @@ async def admit_upload_task(
         scanner_version=SCANNER_VERSION,
         submitter_key=submitter_key,
         allow_result_reuse=False,
+        handoff_key_id=handoff_key_id,
     )
     session.add(row)
     await session.flush()
     return TaskRecord.from_row(row)
+
+
+async def has_incompatible_task_inputs(session: AsyncSession) -> bool:
+    """Detect active work that this deployment's input key cannot decrypt."""
+    task = await session.scalar(
+        select(TaskRow.id).where(
+            TaskRow.status.in_((STATUS_PENDING, STATUS_RUNNING)),
+            TaskRow.handoff_key_id.is_not(None),
+            TaskRow.handoff_key_id.is_distinct_from(configured_handoff_key_id()),
+        ).limit(1)
+    )
+    return task is not None
 
 
 async def get_task(session: AsyncSession, task_id: str) -> TaskRecord | None:
@@ -544,6 +565,10 @@ async def mark_running(
     return result.rowcount == 1
 
 
+async def _discard_task_input(session: AsyncSession, task_id: str) -> None:
+    await session.execute(delete(TaskInputRow).where(TaskInputRow.task_id == task_id))
+
+
 async def mark_completed(
     session: AsyncSession,
     task_id: str,
@@ -596,6 +621,7 @@ async def mark_completed(
     result = await session.execute(update(TaskRow).where(*conditions).values(**values))
     changed = result.rowcount == 1
     if changed:
+        await _discard_task_input(session, task_id)
         metrics_mod.inc_counter("vibecheck_tasks_total", {"status": STATUS_COMPLETED})
     return changed
 
@@ -640,6 +666,7 @@ async def mark_failed(
     )
     changed = result.rowcount == 1
     if changed:
+        await _discard_task_input(session, task_id)
         metrics_mod.inc_counter("vibecheck_tasks_total", {"status": STATUS_FAILED})
     return changed
 
@@ -682,6 +709,7 @@ async def mark_dead(
     )
     changed = result.rowcount == 1
     if changed:
+        await _discard_task_input(session, task_id)
         metrics_mod.inc_counter("vibecheck_tasks_total", {"status": STATUS_DEAD})
     return changed
 
@@ -710,6 +738,7 @@ async def request_cancel(session: AsyncSession, task_id: str) -> str:
             )
         )
         if result.rowcount == 1:
+            await _discard_task_input(session, task_id)
             metrics_mod.inc_counter(
                 "vibecheck_tasks_total", {"status": STATUS_CANCELLED}
             )
@@ -754,6 +783,7 @@ async def mark_cancelled(
     )
     changed = result.rowcount == 1
     if changed:
+        await _discard_task_input(session, task_id)
         metrics_mod.inc_counter("vibecheck_tasks_total", {"status": STATUS_CANCELLED})
         metrics_mod.inc_counter("vibecheck_cancelled_tasks_total")
     return changed
@@ -1003,6 +1033,7 @@ async def recover_expired_tasks(session: AsyncSession) -> dict[str, int]:
                 .execution_options(synchronize_session=False)
             )
             if upd.rowcount:
+                await _discard_task_input(session, row.id)
                 stats["dead"] += 1
             else:
                 stats["skipped"] += 1
