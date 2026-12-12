@@ -711,6 +711,7 @@ class TestScanSummaryInPolling:
         assert response.status_code == 200
         data = response.json()
         assert data["status"] == "completed"
+        assert (data["file_count"], data["total_size"], data["top_level_dir"]) == (1, 12, "mock-extract")
         assert data["scan_summary"] is not None
         assert "total_findings" in data["scan_summary"]
         assert "blocking_findings" in data["scan_summary"]

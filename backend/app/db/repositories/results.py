@@ -496,6 +496,9 @@ async def load_status_enrichment(task_id: str) -> dict[str, Any]:
             "quality_report_available": False,
             "quality_report_url": None,
         }
+        task = await session.get(TaskRow, task_id)
+        if task is not None and task.status == STATUS_COMPLETED:
+            out.update(file_count=task.file_count, total_size=task.total_size, top_level_dir=task.top_level_dir)
         summary = await get_scan_summary(session, task_id)
         out["scan_summary"] = summary
         out["report_url"] = f"/api/check/{task_id}/result" if summary is not None else None

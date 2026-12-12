@@ -16,6 +16,10 @@ from urllib.request import Request, urlopen
 API = f"http://127.0.0.1:{os.getenv('BACKEND_PORT', '8000')}"
 COMPOSE = ["docker", "compose", "-f", "docker-compose.production.yml", *sys.argv[1:]]
 CREDENTIAL_FIXTURE = "synthetic-task-credential"
+SOURCE_FIXTURE = (
+    'def check(order):\n    assert (order > 0, "positive only")\n'
+    'limits = {(-1, "eu"): 1, (-1, "eu"): 2}\n'
+)
 
 
 def compose(*args: str) -> None:
@@ -138,12 +142,7 @@ asyncio.run(main())
 def verify_recreated_services(key: str) -> str:
     compose("stop", "--timeout", "2", "worker")
     try:
-        task_id = submit_upload(
-            key,
-            'def check(order):\n    assert (order > 0, "positive only")\n'
-            'limits = {(-1, "eu"): 1, (-1, "eu"): 2}\n',
-            CREDENTIAL_FIXTURE,
-        )
+        task_id = submit_upload(key, SOURCE_FIXTURE, CREDENTIAL_FIXTURE)
         path = f"/api/check/{task_id}"
         assert get_json(path, key)["status"] == "pending"
         compose("rm", "--stop", "--force", "worker", "backend", "postgres")
@@ -162,6 +161,9 @@ def main() -> None:
     task_id = path.rsplit("/", 1)[-1]
 
     report = wait_for_report(path, key)
+    status = get_json(path, key)
+    assert status["file_count"] == 1 and status["total_size"] == len(SOURCE_FIXTURE.encode())
+    assert status["top_level_dir"] == "demo"
     defects = report["blocks"]["source_quality"]["items"]
     assert {(defect["rule_id"], defect["evidence"][0]["line_start"]) for defect in defects} == {
         ("PY_ASSERT_TUPLE", 2), ("PY_DUPLICATE_KEY", 3),

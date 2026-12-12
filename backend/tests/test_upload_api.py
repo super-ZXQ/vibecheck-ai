@@ -610,6 +610,8 @@ class TestDurableUpload:
         done = await task_manager.get_task_async(task_id)
         assert done.status == "completed"
         assert done.file_count == len(entries) and done.total_size == len(source) + len(asset)
+        status = client.get(f"/api/check/{task_id}", headers=headers).json()
+        assert (status["file_count"], status["total_size"], status["top_level_dir"]) == (len(entries), done.total_size, "demo")
         report = client.get(f"/api/check/{task_id}/quality-report", headers=headers)
         assert report.status_code == 200
         items = report.json()["blocks"]["source_quality"]["items"]
