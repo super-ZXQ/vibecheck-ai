@@ -27,7 +27,6 @@ class SourceIssue:
 
 @dataclass(frozen=True, slots=True)
 class AssertEdit:
-    line: int
     start: int
     end: int
     replacement: bytes
@@ -67,60 +66,96 @@ def _duplicate_literal_keys(node: ast.Dict) -> Iterator[ast.expr]:
         seen.add(value)
 
 
+def _shadowed_class_methods(node: ast.ClassDef) -> Iterator[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Find plain method definitions that replace an earlier class binding."""
+    if node.keywords:
+        return
+    seen: set[str] = set()
+    for member in node.body:
+        if not isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            seen.clear()
+            continue
+        if member.decorator_list or member.type_params:
+            seen.clear()
+            continue
+
+        # A class executes decorators, default values and some annotations
+        # while defining methods. Avoid guessing about dynamically saved or
+        # captured bindings when that code can see the class namespace.
+        header = list(ast.walk(member.args))
+        if member.returns is not None:
+            header.extend(ast.walk(member.returns))
+        if any(isinstance(part, ast.expr) and not isinstance(part, (ast.Name, ast.Constant)) for part in header):
+            seen.clear()
+            continue
+        seen.difference_update(part.id for part in header if isinstance(part, ast.Name))
+        if member.name in seen:
+            yield member
+        seen.add(member.name)
+
+
 def _always_truthy_assert(node: ast.Assert) -> bool:
     return isinstance(node.test, ast.Tuple) and any(
         not isinstance(element, ast.Starred) for element in node.test.elts
     )
 
 
-def _physical_lines(source: str) -> list[str]:
-    return re.split(r"(?<=\n)|(?<=\r)(?!\n)", source)
+def _line_offsets(source: str) -> list[int]:
+    # Python AST column offsets are UTF-8 bytes, including on non-UTF-8 files
+    # decoded by the caller. Only physical source newlines start a new line.
+    offsets = [0]
+    for line in re.split(r"(?<=\n)|(?<=\r)(?!\n)", source):
+        offsets.append(offsets[-1] + len(line.encode("utf-8")))
+    return offsets
 
 
-def _assert_edit(node: ast.Assert, lines: list[str]) -> AssertEdit | None:
+def _end_offset(node: ast.stmt | ast.expr, offsets: list[int]) -> int | None:
+    if node.end_lineno is None or node.end_col_offset is None:
+        return None
+    return offsets[node.end_lineno - 1] + node.end_col_offset
+
+
+def _assert_edit(node: ast.Assert, source: bytes, offsets: list[int]) -> AssertEdit | None:
     test = node.test
-    if (
-        node.msg is not None
-        or not isinstance(test, ast.Tuple)
-        or len(test.elts) != 2
-        or test.end_lineno != test.lineno
-        or node.end_lineno != node.lineno
-        or node.end_col_offset is None
-        or test.end_col_offset is None
-    ):
+    if node.msg is not None or not isinstance(test, ast.Tuple) or len(test.elts) != 2:
         return None
 
-    line = lines[test.lineno - 1].encode("utf-8")
-    original = line[test.col_offset:test.end_col_offset]
-    if not original.startswith(b"(") or not original.endswith(b")"):
-        return None
     condition, message = test.elts
     if any(isinstance(element, ast.Starred) for element in test.elts):
         return None
 
-    # Keep the original expressions and source formatting. The tuple is one
-    # line, so splitting at its separator can preserve all surrounding text.
-    separator_start = condition.end_col_offset
-    if separator_start is None:
+    start = offsets[test.lineno - 1] + test.col_offset
+    end = _end_offset(test, offsets)
+    statement_end = _end_offset(node, offsets)
+    condition_end = _end_offset(condition, offsets)
+    message_end = _end_offset(message, offsets)
+    if end is None or statement_end is None or condition_end is None or message_end is None:
         return None
-    tail_start = message.end_col_offset
-    if tail_start is None:
+    if not source[start:end].startswith(b"(") or not source[start:end].endswith(b")"):
         return None
-    separator = line[separator_start:message.col_offset]
-    tail = line[tail_start:test.end_col_offset - 1]
-    if separator.strip() != b"," or tail.strip() not in {b"", b","}:
+
+    message_start = offsets[message.lineno - 1] + message.col_offset
+    separator = source[condition_end:message_start]
+    if not separator.lstrip().startswith(b","):
         return None
+    tail = source[message_end:end - 1]
+    if tail.lstrip().startswith(b","):
+        tail = tail.replace(b",", b"", 1)
+
+    # Give each original expression its own parentheses so implicit newline
+    # continuation survives. Leave the whitespace and comments intact.
     replacement = (
-        line[test.col_offset:separator_start]
+        source[start:condition_end]
         + separator.replace(b",", b"), (", 1)
-        + line[message.col_offset:tail_start]
-        + tail.replace(b",", b"", 1)
+        + source[message_start:message_end]
+        + tail
         + b")"
     )
+    statement_start = offsets[node.lineno - 1] + node.col_offset
     try:
-        statement = line[node.col_offset:test.col_offset] + replacement + line[test.end_col_offset:node.end_col_offset]
-        candidate = ast.parse(statement).body[0]
-    except SyntaxError:
+        statement = source[statement_start:start] + replacement + source[end:statement_end]
+        candidate, = ast.parse(statement).body
+    except (SyntaxError, ValueError):
         return None
     if (
         not isinstance(candidate, ast.Assert)
@@ -129,7 +164,7 @@ def _assert_edit(node: ast.Assert, lines: list[str]) -> AssertEdit | None:
         or ast.dump(candidate.msg) != ast.dump(message)
     ):
         return None
-    return AssertEdit(test.lineno, test.col_offset, test.end_col_offset, replacement)
+    return AssertEdit(start, end, replacement)
 
 
 def inspect_python(source: str) -> Iterator[SourceIssue]:
@@ -142,16 +177,20 @@ def inspect_python(source: str) -> Iterator[SourceIssue]:
         yield SourceIssue("PY_SYNTAX", line, max(line, error.end_lineno or line))
         return
 
-    lines = _physical_lines(source)
+    raw = source.encode("utf-8")
+    offsets = _line_offsets(source)
     for node in ast.walk(tree):
         if isinstance(node, ast.Assert) and _always_truthy_assert(node):
             yield SourceIssue(
                 "PY_ASSERT_TUPLE", node.lineno, node.end_lineno or node.lineno,
-                editable=_assert_edit(node, lines) is not None,
+                editable=_assert_edit(node, raw, offsets) is not None,
             )
         elif isinstance(node, ast.Dict):
             for key in _duplicate_literal_keys(node):
                 yield SourceIssue("PY_DUPLICATE_KEY", key.lineno, key.end_lineno or key.lineno)
+        elif isinstance(node, ast.ClassDef):
+            for member in _shadowed_class_methods(node):
+                yield SourceIssue("PY_SHADOWED_METHOD", member.lineno, member.end_lineno or member.lineno)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.end_lineno is not None:
             length = node.end_lineno - node.lineno + 1
             if length > FUNCTION_LINE_LIMIT:
@@ -159,25 +198,29 @@ def inspect_python(source: str) -> Iterator[SourceIssue]:
 
 
 def repair_python_assertions(source: str) -> tuple[str, int]:
-    """Rewrite proven single-line tuple assertions and verify the full source."""
+    """Rewrite verified tuple assertions and check the full source."""
     tree = ast.parse(source)
-    lines = _physical_lines(source)
+    raw = source.encode("utf-8")
+    offsets = _line_offsets(source)
     edits = [
         edit
         for node in ast.walk(tree)
         if isinstance(node, ast.Assert) and _always_truthy_assert(node)
-        and (edit := _assert_edit(node, lines)) is not None
+        and (edit := _assert_edit(node, raw, offsets)) is not None
     ]
-    for edit in sorted(edits, key=lambda item: (item.line, item.start), reverse=True):
-        original = lines[edit.line - 1].encode("utf-8")
-        lines[edit.line - 1] = (original[:edit.start] + edit.replacement + original[edit.end:]).decode("utf-8")
-
-    repaired = "".join(lines)
+    if not edits:
+        return source, 0
+    segments: list[bytes] = []
+    offset = 0
+    for edit in sorted(edits, key=lambda item: item.start):
+        segments.extend((raw[offset:edit.start], edit.replacement))
+        offset = edit.end
+    segments.append(raw[offset:])
+    repaired = b"".join(segments).decode("utf-8")
     # Compiling checks statement placement and scopes without running any code.
-    if edits:
-        compile(repaired, "<verified repair>", "exec", dont_inherit=True)
-        remaining = sum(issue.rule == "PY_ASSERT_TUPLE" for issue in inspect_python(repaired))
-        previous = sum(issue.rule == "PY_ASSERT_TUPLE" for issue in inspect_python(source))
-        if previous - remaining != len(edits):
-            raise ValueError("edited assertions failed verification")
+    compile(repaired, "<verified repair>", "exec", dont_inherit=True)
+    remaining = sum(issue.rule == "PY_ASSERT_TUPLE" for issue in inspect_python(repaired))
+    previous = sum(issue.rule == "PY_ASSERT_TUPLE" for issue in inspect_python(source))
+    if previous - remaining != len(edits):
+        raise ValueError("edited assertions failed verification")
     return repaired, len(edits)

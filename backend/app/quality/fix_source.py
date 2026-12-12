@@ -51,7 +51,7 @@ def main() -> int:
         source, encoding = decode_python_source(original)
         repaired, count = repair_python_assertions(source)
         if count == 0:
-            print("此文件中没有可以验证的单行元组断言补丁。")
+            print("此文件中没有可以验证的元组断言补丁。")
             return 0
         if args.apply:
             _apply(path, original, repaired.encode(encoding), metadata.st_mode)

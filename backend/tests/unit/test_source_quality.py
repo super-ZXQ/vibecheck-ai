@@ -111,6 +111,69 @@ def test_verified_repair_preserves_comments_and_asserts_the_condition():
         scope["check"](0)
 
 
+def test_multiline_repair_preserves_comments_and_byte_offsets():
+    code = (
+        'def check(数值):\r\n'
+        '    assert (\r\n'
+        '        数值 > 0,  # keep this comma, too\r\n'
+        '        "必须为正数",  # and this one, too\r\n'
+        '    )\r\n'
+        '    assert (数值 < 10, "必须小于十")\r\n'
+    )
+    findings = list(inspect_python(code))
+    assert [(issue.line, issue.end_line, issue.editable) for issue in findings] == [
+        (2, 5, True), (6, 6, True),
+    ]
+    repaired, count = repair_python_assertions(code)
+    assert count == 2
+    assert "# keep this comma, too\r\n" in repaired and "# and this one, too\r\n" in repaired
+    assert repair_python_assertions(repaired) == (repaired, 0)
+    scope = {}
+    exec(compile(repaired, "<local multiline repair test>", "exec"), scope)  # noqa: S102 — fixed test fixture
+    scope["check"](1)
+    with pytest.raises(AssertionError, match="必须为正数"):
+        scope["check"](0)
+    with pytest.raises(AssertionError, match="必须小于十"):
+        scope["check"](10)
+
+
+def test_tuple_with_three_conditions_requires_intent_review():
+    code = "assert (first, second, third)\n"
+    issue, = inspect_python(code)
+    assert issue.rule == "PY_ASSERT_TUPLE" and not issue.editable
+    assert repair_python_assertions(code) == (code, 0)
+
+
+def test_report_locates_the_shadowing_class_method(tmp_path):
+    (tmp_path / "test_execution.py").write_text(
+        "class TestExecution:\n"
+        "    def test_reports_pending(self):\n"
+        "        assert pending()\n"
+        "    def test_reports_running(self):\n"
+        "        assert running()\n"
+        "    def test_reports_pending(self):\n"
+        "        assert retrying()\n",
+        encoding="utf-8",
+    )
+    block = source_quality.analyze_source_quality(RepositoryIndex(tmp_path))
+    issue, = block.items
+    assert issue.rule_id == "PY_SHADOWED_METHOD"
+    assert issue.evidence[0].line_start == 6
+    assert issue.item_id not in block.to_dict()["fixable_item_ids"]
+
+
+@pytest.mark.parametrize("members", [
+    "    @property\n    def mode(self): ...\n    @mode.setter\n    def mode(self, value): ...\n",
+    "    @overload\n    def mode(self, value: int): ...\n    def mode(self, value): ...\n",
+    "    if enabled:\n        def mode(self): ...\n    else:\n        def mode(self): ...\n",
+    "    def mode(self): ...\n    old_mode = mode\n    def mode(self): ...\n",
+    "    def mode(self): ...\n    def mode(self, old_mode=mode): ...\n",
+    "    def mode(self): ...\n    def other(self, callback=register(locals())): ...\n    def mode(self): ...\n",
+])
+def test_expected_rebindings_and_dynamic_class_bodies_do_not_report_shadowing(members):
+    assert not list(inspect_python("class Modes:\n" + members))
+
+
 def test_local_preview_does_not_write_and_apply_preserves_encoding(tmp_path, monkeypatch, capsys):
     file = tmp_path / "assertions.py"
     source = '# coding: latin-1\nassert (False, "café")\n'.encode("latin-1")

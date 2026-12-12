@@ -5,4 +5,4 @@ way that should invalidate previously completed results for the same commit.
 """
 
 # Scan schema + assessment policy + repair policy + rules identity.
-SCANNER_VERSION = "scanner-v6|p0-6-v1|p0-7-v1|schema-v2"
+SCANNER_VERSION = "scanner-v7|p0-6-v1|p0-7-v1|schema-v2"
