@@ -400,8 +400,8 @@ async def download_tarball(repo_url: str) -> DownloadResult:
                                 )
                             f.write(chunk)
 
-                    download_succeeded = True
                     break
+        download_succeeded = True
 
     except GitHubDownloadError:
         raise

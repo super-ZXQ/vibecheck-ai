@@ -360,8 +360,8 @@ async def touch_heartbeat_async(task_id: str, worker_id: str | None = None) -> b
     return await _with_session(task_repo.touch_heartbeat, task_id, worker_id)
 
 
-async def mark_cancelled_async(task_id: str) -> bool:
-    return await _with_session(task_repo.mark_cancelled, task_id)
+async def mark_cancelled_async(task_id: str, *, worker_id: str | None = None) -> bool:
+    return await _with_session(task_repo.mark_cancelled, task_id, worker_id=worker_id)
 
 
 async def is_cancel_requested_async(task_id: str) -> bool:
@@ -399,10 +399,23 @@ async def complete_as_reused_async(
         if (
             task is None
             or not task.allow_result_reuse
-            or not source_task.allow_result_reuse
             or task.cancelled_at is not None
             or task.status not in (STATUS_PENDING, STATUS_RUNNING)
             or (worker_id is not None and task.worker_id != worker_id)
+        ):
+            return False
+        # Keep retention from removing a source report partway through the copy.
+        source = await session.get(TaskRow, source_task.id, with_for_update={"read": True})
+        require_commit = worker_id is not None or task.resolved_commit_sha is not None
+        if (
+            source is None
+            or source.status != STATUS_COMPLETED
+            or not source.allow_result_reuse
+            or task_repo.normalize_repo_url(task.repo_url) != task_repo.normalize_repo_url(source.repo_url)
+            or task.scanner_version != source.scanner_version
+            or (require_commit and (
+                not task.resolved_commit_sha or task.resolved_commit_sha != source.resolved_commit_sha
+            ))
         ):
             return False
         existing_scan = await session.scalar(
@@ -410,15 +423,15 @@ async def complete_as_reused_async(
         )
         if existing_scan is not None:
             return False
-        if not await result_repo.copy_task_results(session, source_task.id, new_task_id):
+        if not await result_repo.copy_task_results(session, source.id, new_task_id):
             return False
         completed = await task_repo.mark_completed(
             session,
             new_task_id,
-            file_count=source_task.file_count or 0,
-            total_size=source_task.total_size or 0,
-            top_level_dir=source_task.top_level_dir or "reused",
-            reused_from_task_id=source_task.id,
+            file_count=source.file_count or 0,
+            total_size=source.total_size or 0,
+            top_level_dir=source.top_level_dir or "reused",
+            reused_from_task_id=source.id,
             worker_id=worker_id,
         )
         if not completed:

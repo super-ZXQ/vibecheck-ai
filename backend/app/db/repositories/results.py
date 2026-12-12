@@ -516,118 +516,161 @@ async def load_status_enrichment(task_id: str) -> dict[str, Any]:
         return out
 
 
+def _report_object(raw: Any) -> dict[str, Any]:
+    payload = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(payload, dict):
+        raise TypeError("report payload is not an object")
+    return payload
+
+
+def _copy_payload(raw: Any, source_id: str, dest_id: str, **metadata: str) -> str:
+    payload = _report_object(raw)
+    if payload.get("task_id") != source_id:
+        raise ValueError("source report task identity does not match")
+    return json.dumps({**payload, "task_id": dest_id, **metadata}, ensure_ascii=False)
+
+
+def _copy_scan(row: ScanResultRow, task_id: str, now: datetime) -> ScanResultRow:
+    _report_object(row.result_json)
+    _report_object(row.summary_json)
+    return ScanResultRow(
+        task_id=task_id,
+        schema_version=row.schema_version,
+        result_json=row.result_json,
+        summary_json=row.summary_json,
+        total_findings=row.total_findings,
+        blocking_findings=row.blocking_findings,
+        total_notices=row.total_notices,
+        total_skipped_files=row.total_skipped_files,
+        total_scan_errors=row.total_scan_errors,
+        total_files_scanned=row.total_files_scanned,
+        total_lines_scanned=row.total_lines_scanned,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _copy_assessment(
+    row: AssessmentResultRow, task_id: str, now: datetime, scan_version: str,
+) -> AssessmentResultRow:
+    timestamp = now.isoformat()
+    return AssessmentResultRow(
+        task_id=task_id,
+        schema_version=row.schema_version,
+        policy_version=row.policy_version,
+        assessment_scope=row.assessment_scope,
+        assessment_json=_copy_payload(
+            row.assessment_json, row.task_id, task_id, created_at=timestamp, updated_at=timestamp,
+        ),
+        score=row.score,
+        verdict=row.verdict,
+        source_scan_updated_at=scan_version,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _copy_repair(
+    row: RepairResultRow, task_id: str, now: datetime, scan_version: str, assessment_version: str,
+) -> RepairResultRow:
+    timestamp = now.isoformat()
+    return RepairResultRow(
+        task_id=task_id,
+        schema_version=row.schema_version,
+        policy_version=row.policy_version,
+        repair_scope=row.repair_scope,
+        repair_json=_copy_payload(
+            row.repair_json,
+            row.task_id,
+            task_id,
+            created_at=timestamp,
+            updated_at=timestamp,
+            source_scan_updated_at=scan_version,
+            source_assessment_updated_at=assessment_version,
+        ),
+        plan_status=row.plan_status,
+        total_repair_groups=row.total_repair_groups,
+        blocking_repair_groups=row.blocking_repair_groups,
+        source_scan_updated_at=scan_version,
+        source_assessment_updated_at=assessment_version,
+        source_assessment_policy_version=row.source_assessment_policy_version,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _copy_llm(
+    row: LlmAnalysisResultRow, task_id: str, now: datetime, scan_version: str,
+) -> LlmAnalysisResultRow:
+    return LlmAnalysisResultRow(
+        task_id=task_id,
+        schema_version=row.schema_version,
+        analysis_json=_copy_payload(row.analysis_json, row.task_id, task_id),
+        total_analyzed=row.total_analyzed,
+        total_fallback=row.total_fallback,
+        source=row.source,
+        source_scan_updated_at=scan_version,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _copy_quality(
+    row: QualityCheckResultRow, task_id: str, now: datetime, scan_version: str,
+) -> QualityCheckResultRow:
+    return QualityCheckResultRow(
+        task_id=task_id,
+        schema_version=row.schema_version,
+        overall_status=row.overall_status,
+        block_statuses_json=row.block_statuses_json,
+        quality_json=_copy_payload(
+            row.quality_json, row.task_id, task_id, generated_at=now.isoformat(),
+        ),
+        total_items=row.total_items,
+        manual_items=row.manual_items,
+        fixable_items=row.fixable_items,
+        source_scan_updated_at=scan_version,
+        created_at=now,
+        updated_at=now,
+    )
+
+
 async def copy_task_results(
-    session: AsyncSession, source_task_id: str, dest_task_id: str
+    session: AsyncSession, source_task_id: str, dest_task_id: str,
 ) -> bool:
-    """Copy desensitized result rows for dedup reuse."""
+    """Copy one consistent report chain, ready to publish under the new task."""
+    scan = await session.get(ScanResultRow, source_task_id)
+    assessment = await session.get(AssessmentResultRow, source_task_id)
+    repair = await session.get(RepairResultRow, source_task_id)
+    llm = await session.get(LlmAnalysisResultRow, source_task_id)
+    quality = await session.get(QualityCheckResultRow, source_task_id)
     now = _now()
-    copied = False
-    src_scan = await session.get(ScanResultRow, source_task_id)
-    if src_scan is not None:
-        session.add(
-            ScanResultRow(
-                task_id=dest_task_id,
-                schema_version=src_scan.schema_version,
-                result_json=src_scan.result_json,
-                summary_json=src_scan.summary_json,
-                total_findings=src_scan.total_findings,
-                blocking_findings=src_scan.blocking_findings,
-                total_notices=src_scan.total_notices,
-                total_skipped_files=src_scan.total_skipped_files,
-                total_scan_errors=src_scan.total_scan_errors,
-                total_files_scanned=src_scan.total_files_scanned,
-                total_lines_scanned=src_scan.total_lines_scanned,
-                created_at=_as_dt(now),
-                updated_at=_as_dt(now),
-            )
-        )
-        copied = True
-    src_assess = await session.get(AssessmentResultRow, source_task_id)
-    if src_assess is not None:
-        session.add(
-            AssessmentResultRow(
-                task_id=dest_task_id,
-                schema_version=src_assess.schema_version,
-                policy_version=src_assess.policy_version,
-                assessment_scope=src_assess.assessment_scope,
-                assessment_json=src_assess.assessment_json,
-                score=src_assess.score,
-                verdict=src_assess.verdict,
-                source_scan_updated_at=src_assess.source_scan_updated_at,
-                created_at=_as_dt(now),
-                updated_at=_as_dt(now),
-            )
-        )
-    src_repair = await session.get(RepairResultRow, source_task_id)
-    if src_repair is not None:
-        session.add(
-            RepairResultRow(
-                task_id=dest_task_id,
-                schema_version=src_repair.schema_version,
-                policy_version=src_repair.policy_version,
-                repair_scope=src_repair.repair_scope,
-                repair_json=src_repair.repair_json,
-                plan_status=src_repair.plan_status,
-                total_repair_groups=src_repair.total_repair_groups,
-                blocking_repair_groups=src_repair.blocking_repair_groups,
-                source_scan_updated_at=src_repair.source_scan_updated_at,
-                source_assessment_updated_at=src_repair.source_assessment_updated_at,
-                source_assessment_policy_version=src_repair.source_assessment_policy_version,
-                created_at=_as_dt(now),
-                updated_at=_as_dt(now),
-            )
-        )
-    src_llm = await session.get(LlmAnalysisResultRow, source_task_id)
-    if src_llm is not None:
-        session.add(
-            LlmAnalysisResultRow(
-                task_id=dest_task_id,
-                schema_version=src_llm.schema_version,
-                analysis_json=src_llm.analysis_json,
-                total_analyzed=src_llm.total_analyzed,
-                total_fallback=src_llm.total_fallback,
-                source=src_llm.source,
-                source_scan_updated_at=src_llm.source_scan_updated_at,
-                created_at=_as_dt(now),
-                updated_at=_as_dt(now),
-            )
-        )
-    src_quality = await session.get(QualityCheckResultRow, source_task_id)
-    if src_quality is not None:
-        session.add(
-            QualityCheckResultRow(
-                task_id=dest_task_id,
-                schema_version=src_quality.schema_version,
-                overall_status=src_quality.overall_status,
-                block_statuses_json=src_quality.block_statuses_json,
-                quality_json=_rebase_quality_json(
-                    src_quality.quality_json,
-                    dest_task_id,
-                    _as_dt(now).isoformat(),
-                ),
-                total_items=src_quality.total_items,
-                manual_items=src_quality.manual_items,
-                fixable_items=src_quality.fixable_items,
-                source_scan_updated_at=src_quality.source_scan_updated_at,
-                created_at=_as_dt(now),
-                updated_at=_as_dt(now),
-            )
-        )
-    await session.flush()
-    return copied
-
-
-def _rebase_quality_json(
-    raw: Any, task_id: str, generated_at: str
-) -> Any:
-    """Point a dedup-copied report at the destination task and generation time."""
+    timestamp = now.isoformat()
+    copies: list[ScanResultRow | AssessmentResultRow | RepairResultRow | LlmAnalysisResultRow | QualityCheckResultRow] = []
     try:
-        parsed = json.loads(raw) if isinstance(raw, str) else raw
-    except (json.JSONDecodeError, TypeError, ValueError):
-        return raw
-    if not isinstance(parsed, dict):
-        return raw
-    parsed = dict(parsed)
-    parsed["task_id"] = task_id
-    parsed["generated_at"] = generated_at
-    return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+        if scan is not None:
+            copies.append(_copy_scan(scan, dest_task_id, now))
+        if assessment is not None:
+            copies.append(_copy_assessment(
+                assessment, dest_task_id, now, timestamp if scan is not None else assessment.source_scan_updated_at,
+            ))
+        if repair is not None:
+            copies.append(_copy_repair(
+                repair,
+                dest_task_id,
+                now,
+                timestamp if scan is not None else repair.source_scan_updated_at,
+                timestamp if assessment is not None else repair.source_assessment_updated_at,
+            ))
+        if llm is not None:
+            copies.append(_copy_llm(llm, dest_task_id, now, timestamp if scan is not None else llm.source_scan_updated_at))
+        if quality is not None:
+            copies.append(_copy_quality(
+                quality, dest_task_id, now, timestamp if scan is not None else quality.source_scan_updated_at,
+            ))
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+    session.add_all(copies)
+    await session.flush()
+    return scan is not None

@@ -232,7 +232,7 @@ class TestTaskLifecycle:
         )
 
         # Mock download and extract to succeed
-        def mock_extract(tarball_bytes, tmp_root=None):
+        def mock_extract(tarball_bytes, tmp_root=None, **_kwargs):
             return make_mock_extract_result(tmp_path)
 
         with patch(
@@ -395,7 +395,7 @@ class TestConcurrency:
             running_count -= 1
             return make_mock_download_result(tmp_path, repo_url)
 
-        def mock_extract(tarball_bytes, tmp_root=None):
+        def mock_extract(tarball_bytes, tmp_root=None, **_kwargs):
             return make_mock_extract_result(tmp_path)
 
         # Create 3 tasks

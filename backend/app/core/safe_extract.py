@@ -40,42 +40,6 @@ class ExtractionResult:
     rejected_entries: list[str] = field(default_factory=list)
 
 
-@dataclass
-class _PendingExtract:
-    """Handoff for a reserved extraction destination + cancellation event.
-
-    Only one task is processed at a time (background runner global lock),
-    so a single shared slot is sufficient.
-    """
-    dest_dir: Path
-    cancel_event: threading.Event
-
-
-# Reserved by the background runner before starting the extraction thread,
-# consumed by safe_extract_to_temp. Lets the runner locate the partially
-# written directory and signal cancellation even on a stage timeout.
-_pending_extract: _PendingExtract | None = None
-
-
-def reserve_extract(tmp_root: str | Path | None = None) -> _PendingExtract:
-    """Reserve an extraction destination + cancel event for the next call."""
-    global _pending_extract
-    slot = _PendingExtract(
-        dest_dir=prepare_extract_dest(tmp_root),
-        cancel_event=threading.Event(),
-    )
-    _pending_extract = slot
-    return slot
-
-
-def consume_extract() -> _PendingExtract | None:
-    """Consume (and clear) the reserved extraction slot, if any."""
-    global _pending_extract
-    slot = _pending_extract
-    _pending_extract = None
-    return slot
-
-
 # --- Member validation ---
 
 def _validate_member_name(name: str) -> str:
@@ -382,17 +346,9 @@ def safe_extract_to_temp(
 ) -> ExtractionResult:
     """Extract tarball to an isolated temporary directory.
 
-    When ``dest_dir``/``cancel_event`` are omitted, any slot reserved via
-    :func:`reserve_extract` is consumed (used by the background runner so a
-    stage timeout can locate and clean up the partial directory). Falls back
-    to a freshly generated unique subdirectory under tmp_root.
+    A caller can supply a reserved destination and cancellation event.
     The caller is responsible for cleaning up the directory when done.
     """
-    if dest_dir is None or cancel_event is None:
-        pending = consume_extract()
-        if pending is not None:
-            dest_dir = dest_dir or pending.dest_dir
-            cancel_event = cancel_event or pending.cancel_event
     if dest_dir is None:
         dest_dir = prepare_extract_dest(tmp_root)
 

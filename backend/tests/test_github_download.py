@@ -166,6 +166,21 @@ class TestNormalRedirectDownload:
         cleanup_download(result.temp_file)
         assert not result.temp_file.exists()
 
+    @pytest.mark.asyncio
+    async def test_connection_close_failure_discards_unhanded_archive(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("app.core.config.settings.tmp_dir", str(tmp_path))
+        monkeypatch.setattr("app.core.config.settings.github_token", None)
+
+        class CloseFailingClient(MockClient):
+            async def __aexit__(self, *args):
+                assert list(tmp_path.glob("download-*.tar.gz"))
+                raise OSError("simulated close failure")
+
+        client = CloseFailingClient([MockResponse(content=SMALL_CONTENT)])
+        with patch("app.core.github.httpx.AsyncClient", return_value=client), pytest.raises(GitHubDownloadError):
+            await download_tarball(REPO_URL)
+        assert not list(tmp_path.glob("download-*.tar.gz"))
+
 
 # --- Test 2: Redirect request does NOT contain Authorization ---
 

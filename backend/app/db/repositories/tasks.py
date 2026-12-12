@@ -725,14 +725,21 @@ async def request_cancel(session: AsyncSession, task_id: str) -> str:
     return STATUS_RUNNING
 
 
-async def mark_cancelled(session: AsyncSession, task_id: str) -> bool:
+async def mark_cancelled(
+    session: AsyncSession, task_id: str, *, worker_id: str | None = None,
+) -> bool:
     now = utc_now()
+    conditions = [TaskRow.id == task_id, TaskRow.status.not_in(TERMINAL_STATUSES)]
+    if worker_id is not None:
+        # A worker can acknowledge a persisted request on its own attempt.
+        conditions.extend((
+            TaskRow.status == STATUS_RUNNING,
+            TaskRow.worker_id == worker_id,
+            TaskRow.cancelled_at.is_not(None),
+        ))
     result = await session.execute(
         update(TaskRow)
-        .where(
-            TaskRow.id == task_id,
-            TaskRow.status.not_in(TERMINAL_STATUSES),
-        )
+        .where(*conditions)
         .values(
             status=STATUS_CANCELLED,
             stage=STAGE_FINISHED,
