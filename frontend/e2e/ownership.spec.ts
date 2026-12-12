@@ -9,78 +9,54 @@
  * 3. The key stays in the request header — never in the URL or the page.
  */
 
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 import { SUBMITTER_KEY_STORAGE } from "../lib/submitter-key.mjs";
 import { API_BASE, TEST_TASK_ID, mockPendingStatus } from "./fixtures";
 
-test.describe("task ownership key", () => {
-  test("submit and poll carry the same anonymous key", async ({ page }) => {
-    const keys: { submit?: string; poll?: string } = {};
+const SUBMIT_URL = API_BASE + "/api/check";
+const STATUS_URL = SUBMIT_URL + "/" + TEST_TASK_ID;
 
-    await page.route(`${API_BASE}/api/check`, (route) => {
-      keys.submit = route.request().headers()["x-submitter-key"];
+async function submitCheck(page: Page) {
+  await page.goto("/");
+  await page.getByLabel("GitHub 仓库地址").fill("https://github.com/owner/repo");
+  const [submission] = await Promise.all([
+    page.waitForRequest((request) => request.url() === SUBMIT_URL && request.method() === "POST"),
+    page.getByRole("button", { name: "开始检测" }).click(),
+  ]);
+  await page.waitForURL("/check/" + TEST_TASK_ID);
+  return submission.headers()["x-submitter-key"];
+}
+
+test.describe("task ownership key", () => {
+  test.beforeEach(async ({ page }) => {
+    await page.route(SUBMIT_URL, (route) =>
       route.fulfill({
         status: 202,
-        contentType: "application/json",
-        body: JSON.stringify({
+        json: {
           task_id: TEST_TASK_ID,
           status: "pending",
-          check_url: `/api/check/${TEST_TASK_ID}`,
-        }),
-      });
-    });
-    await page.route(`${API_BASE}/api/check/${TEST_TASK_ID}`, (route) => {
-      keys.poll = route.request().headers()["x-submitter-key"];
-      route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify(mockPendingStatus),
-      });
-    });
+          check_url: "/api/check/" + TEST_TASK_ID,
+        },
+      }),
+    );
+    await page.route(STATUS_URL, (route) => route.fulfill({ status: 200, json: mockPendingStatus }));
+  });
 
-    await page.goto("/");
-    await page
-      .getByLabel("GitHub 仓库地址")
-      .fill("https://github.com/owner/repo");
-    await page.getByRole("button", { name: "开始检测" }).click();
-    await page.waitForURL(`/check/${TEST_TASK_ID}`);
-    await expect(page.getByText("正在获取任务状态")).toBeVisible({ timeout: 10_000 });
+  test("submit and poll carry the same anonymous key", async ({ page }) => {
+    const [response, submitted] = await Promise.all([
+      page.waitForResponse((response) => response.url() === STATUS_URL && response.request().method() === "GET"),
+      submitCheck(page),
+    ]);
 
     // Well-formed for the backend pattern (16-64 URL-safe characters).
-    expect(keys.submit).toMatch(/^[a-z0-9]{16,64}$/);
-    expect(keys.poll).toBe(keys.submit);
+    expect(submitted).toMatch(/^[a-z0-9]{16,64}$/);
+    expect(response.request().headers()["x-submitter-key"]).toBe(submitted);
+    await expect(page.locator(".progress-stage-name")).toHaveText("排队中");
   });
 
   test("the key is stored locally and survives a reload", async ({ page }) => {
-    let submittedKey: string | undefined;
-    await page.route(`${API_BASE}/api/check`, (route) => {
-      submittedKey = route.request().headers()["x-submitter-key"];
-      route.fulfill({
-        status: 202,
-        contentType: "application/json",
-        body: JSON.stringify({
-          task_id: TEST_TASK_ID,
-          status: "pending",
-          check_url: `/api/check/${TEST_TASK_ID}`,
-        }),
-      });
-    });
-    await page.route(`${API_BASE}/api/check/${TEST_TASK_ID}`, (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify(mockPendingStatus),
-      }),
-    );
-
-    await page.goto("/");
-    await page
-      .getByLabel("GitHub 仓库地址")
-      .fill("https://github.com/owner/repo");
-    await page.getByRole("button", { name: "开始检测" }).click();
-    await page.waitForURL(`/check/${TEST_TASK_ID}`);
-
+    const submittedKey = await submitCheck(page);
     await page.reload({ waitUntil: "domcontentloaded" });
     const stored = await page.evaluate(
       (key) => window.localStorage.getItem(key),
@@ -90,34 +66,8 @@ test.describe("task ownership key", () => {
   });
 
   test("the key never reaches the URL or the page content", async ({ page }) => {
-    let submittedKey = "";
-    await page.route(`${API_BASE}/api/check`, (route) => {
-      submittedKey = route.request().headers()["x-submitter-key"] ?? "";
-      route.fulfill({
-        status: 202,
-        contentType: "application/json",
-        body: JSON.stringify({
-          task_id: TEST_TASK_ID,
-          status: "pending",
-          check_url: `/api/check/${TEST_TASK_ID}`,
-        }),
-      });
-    });
-    await page.route(`${API_BASE}/api/check/${TEST_TASK_ID}`, (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify(mockPendingStatus),
-      }),
-    );
-
-    await page.goto("/");
-    await page
-      .getByLabel("GitHub 仓库地址")
-      .fill("https://github.com/owner/repo");
-    await page.getByRole("button", { name: "开始检测" }).click();
-    await page.waitForURL(`/check/${TEST_TASK_ID}`);
-    await expect(page.getByText("正在获取任务状态")).toBeVisible({ timeout: 10_000 });
+    const submittedKey = await submitCheck(page);
+    await expect(page.locator(".progress-stage-name")).toHaveText("排队中");
 
     expect(submittedKey.length).toBeGreaterThan(0);
     expect(page.url()).not.toContain(submittedKey);
