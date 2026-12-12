@@ -13,15 +13,19 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from asyncpg.exceptions import PostgresError  # type: ignore[import-untyped]
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.assessment import router as assessment_router
 from app.api.check import router as check_router
 from app.api.repair import router as repair_router
 from app.core.config import Settings, settings
+from app.core.error_codes import DATABASE_UNAVAILABLE, get_error_message
 from app.core.rate_limit import (
     SubmissionRateLimitMiddleware,
     build_submission_limiter,
@@ -29,7 +33,7 @@ from app.core.rate_limit import (
 from app.core.security_headers import SecurityHeadersMiddleware
 from app.core.task_handoff import prepare_task_handoff
 from app.db.database import init_db_async
-from app.db.session import check_database_ready, dispose_engine
+from app.db.session import check_database_ready, dispose_engine, is_database_unavailable
 from app.services import metrics as metrics_mod
 from app.services.llm_user_config import clear_user_configs
 from app.services.task_runtime import task_execution
@@ -87,6 +91,20 @@ async def _readiness(app_settings: Settings) -> JSONResponse:
     return JSONResponse(content={"status": "ready", "dependencies": deps})
 
 
+async def _database_error(_: Request, error: Exception) -> JSONResponse:
+    if not is_database_unavailable(error):
+        raise error
+    logger.warning("Database temporarily unavailable: %s", type(error).__name__)
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": "2"},
+        content={"detail": {
+            "error_code": DATABASE_UNAVAILABLE,
+            "error_message": get_error_message(DATABASE_UNAVAILABLE),
+        }},
+    )
+
+
 def create_app(app_settings: Settings = settings) -> FastAPI:
     """Build the application with explicit environment-dependent controls."""
     production = app_settings.app_env == "production"
@@ -101,6 +119,10 @@ def create_app(app_settings: Settings = settings) -> FastAPI:
         redoc_url=None if production else "/redoc",
         openapi_url=None if production else "/openapi.json",
         lifespan=lifespan,
+        exception_handlers={
+            DBAPIError: _database_error, PoolTimeout: _database_error,
+            PostgresError: _database_error, OSError: _database_error,
+        },
     )
 
     limiter = (

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
+from typing import Any
 
 from app.core.config import settings
 from app.quality.models import (
@@ -46,24 +47,22 @@ _MAX_DIAGNOSTICS = 200
 _RULE_TEXT = {
     "PY_SYNTAX": ("Python 源文件无法解析", "解释器无法加载该文件。", "修复语法后，运行项目对应的 Python 版本和测试。"),
     "JS_SYNTAX": ("JavaScript 或 TypeScript 源文件无法解析", "TypeScript 解析器在标记位置发现语法问题。", "用项目对应的工具链确认语法，再运行类型检查和构建。"),
+    "JS_DUPLICATE_PROPERTY": ("对象属性重复定义", "后面的同名定义会覆盖先前的值或访问器。重复的原型声明会导致语法错误。", "核对要保留的值或改正属性名，再运行类型检查与相关测试。"),
     "PY_ASSERT_TUPLE": ("断言总是为真", "至少包含一个元素的元组恒为真，条件为假时也无法触发断言。", "把断言改为 assert 条件, 提示。加入条件为假时的回归测试。"),
     "PY_DUPLICATE_KEY": ("字典中重复定义键", "后面的值会覆盖前面同名或相等的键。", "确认预期值，合并或移除重复的键，再检查调用方。"),
     "PY_SHADOWED_METHOD": ("类中的同名方法被覆盖", "后定义的方法覆盖了同一类中的较早定义，可能导致其中一项测试或业务逻辑失效。", "确认两个方法的用途。需要同时保留时，使用不同名称并更新调用方。"),
     "LONG_FUNCTION": ("函数超过维护长度预算", "职责集中会增加理解和测试单个行为的成本。", "沿数据校验、业务决策和副作用边界拆分，保留已有行为测试。"),
 }
+_LOCAL_REPAIRS = {
+    "PY_ASSERT_TUPLE": "python_tuple_assertion",
+    "JS_DUPLICATE_PROPERTY": "javascript_duplicate_property",
+}
 
 
-def inspect_javascript(
-    files: list[tuple[str, str]], *, timeout: float, max_issues: int = _MAX_DIAGNOSTICS,
-) -> tuple[list[tuple[int, SourceIssue]], int, bool]:
+def _run_javascript_checker(request: dict[str, Any], timeout: float) -> dict[str, Any]:
     node = shutil.which(settings.frontend_analyzer_node_bin)
     if node is None or not (_NODE_SCRIPT.parent / "node_modules/ts-morph").is_dir():
         raise FileNotFoundError("trusted TypeScript parser is unavailable")
-    request = {
-        "files": [{"suffix": suffix, "text": text} for suffix, text in files],
-        "functionLineLimit": FUNCTION_LINE_LIMIT,
-        "maxIssues": max_issues,
-    }
     proc = subprocess.run(
         [node, f"--max-old-space-size={settings.frontend_analyzer_memory_mb}", str(_NODE_SCRIPT)],
         cwd=_NODE_SCRIPT.parent,
@@ -74,15 +73,36 @@ def inspect_javascript(
         timeout=timeout,
         check=True,
     )
-    report = json.loads(proc.stdout)
+    return json.loads(proc.stdout)
+
+
+def inspect_javascript(
+    files: list[tuple[str, str]], *, timeout: float, max_issues: int = _MAX_DIAGNOSTICS,
+) -> tuple[list[tuple[int, SourceIssue]], int, bool]:
+    report = _run_javascript_checker({
+        "files": [{"suffix": suffix, "text": text} for suffix, text in files],
+        "functionLineLimit": FUNCTION_LINE_LIMIT,
+        "maxIssues": max_issues,
+    }, timeout)
     issues = [
         (entry["index"], SourceIssue(
             rule=entry["rule"], line=entry["line"], end_line=entry["end_line"],
             length=entry.get("length", 0), diagnostic=entry.get("diagnostic"),
+            editable=entry.get("editable", False), previous_line=entry.get("previous_line"),
+            column=entry.get("column"), previous_column=entry.get("previous_column"),
         ))
         for entry in report["issues"]
     ]
     return issues, report["skipped"], report["truncated"]
+
+
+def repair_javascript_properties(source: str, suffix: str) -> tuple[str, int]:
+    """Return verified edits for an explicitly selected UTF-8 source file."""
+    report = _run_javascript_checker({
+        "files": [{"suffix": suffix, "text": source}],
+        "repair": True,
+    }, settings.quality_analyzer_timeout)
+    return report["text"], report["count"]
 
 
 def _quality_item(path: str, issue: SourceIssue, ordinal: int) -> QualityItem:
@@ -94,9 +114,17 @@ def _quality_item(path: str, issue: SourceIssue, ordinal: int) -> QualityItem:
         detail = f"函数 {issue.length} 行，预算 {FUNCTION_LINE_LIMIT} 行。"
     if issue.diagnostic is not None:
         detail = f"TypeScript 解析诊断 TS{issue.diagnostic}。"
+    if issue.column is not None:
+        detail = f"{detail}位于第 {issue.column} 列。"
     if issue.editable:
-        details["local_repair"] = "python_tuple_assertion"
-        suggestion = "可在本地预览修复补丁。核对断言意图并运行测试，再应用变更。"
+        details["local_repair"] = _LOCAL_REPAIRS[issue.rule]
+        suggestion = "可在本地预览修复补丁。核对补丁并运行相关测试，再应用变更。"
+    evidence = [QualityEvidence(method, detail, path, issue.line, issue.end_line)]
+    if issue.previous_line is not None:
+        previous = "同一对象中先前的同名定义。"
+        if issue.previous_column is not None:
+            previous += f"位于第 {issue.previous_column} 列。"
+        evidence.append(QualityEvidence(method, previous, path, issue.previous_line, issue.previous_line))
     item_key = hashlib.sha256(f"{path}\0{issue.rule}\0{ordinal}".encode()).hexdigest()[:18]
     return QualityItem(
         item_id=f"source-{item_key}", dimension=DIMENSION_SOURCE_QUALITY,
@@ -105,7 +133,7 @@ def _quality_item(path: str, issue: SourceIssue, ordinal: int) -> QualityItem:
         severity="P3" if issue.length else "P1" if issue.rule.endswith("_SYNTAX") else "P2",
         impact=impact, suggestion=suggestion,
         fixability=FIXABILITY_DIFF if issue.editable else FIXABILITY_REPORT,
-        evidence=[QualityEvidence(method, detail, path, issue.line, issue.end_line)],
+        evidence=evidence,
         details=details,
     )
 

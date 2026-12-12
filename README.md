@@ -16,7 +16,7 @@
 - **检测流程可视化**：下载 → 解压 → 扫描 → 评估 → 修复 → 分析，六步进度指示 + 实时百分比与文件/大小统计。
 - **发现问题清单**：按严重程度分级，支持按维度筛选、按严重性筛选、关键词搜索与分页。
 - **安全评估**：默认折叠的评分明细与评分上限，逐条可展开查看依据。
-- **源码缺陷检查**。报告定位 Python、JavaScript、TypeScript 的语法错误，以及 Python 恒真断言、重复字典键、被覆盖的类方法和超长函数。支持对可验证的单行和多行元组断言生成本地补丁。覆盖不完整时，报告会标明缺失范围。
+- **源码缺陷检查**。定位 Python、JavaScript 和 TypeScript 的语法问题和超长函数，检查 Python 恒真断言、重复字典键、同名方法覆盖和 JS/TS 重复对象属性。可预览元组断言及相邻同值字面量属性的修复补丁，报告会标出覆盖缺口。
 - **修复计划**：按维度分组的可复制修复指令，支持一键复制整段 Agent Prompt，并提供「不会自动执行」免责声明。
 - **LLM 分析**：基于非阻断式分析生成修复建议，结果不可用时自动回退到模板。
 - **每用户 LLM 配置**：用户可在页头填写自己的 LLM API Key / Base URL / 模型。浏览器从 localStorage 读取凭据，随检测请求以 `X-LLM-*` 请求头发送。生产后端通过私有内存卷交给 Worker，仅用于本次检测，任务结束即清理。
@@ -96,11 +96,11 @@ Retry / Recovery / Cancel / Dedup
 
 ## 本地修复与维护性门禁
 
-在 `backend` 目录运行 `python -m app.quality.fix_source /path/to/file.py` 预览断言修复。核对断言意图后，加 `--apply` 应用。工具会验证改动后的文件可以编译，并检查相应的恒真断言已消失。
+在 `backend` 目录运行 `python -m app.quality.fix_source /path/to/file.py` 或将路径换成 JS/TS 源文件，预览修复补丁。Python 补丁会重新编译并核对断言，JS/TS 补丁会重新解析并核对重复定义是否消失。JS/TS 补丁适用于相邻且键和值完全一致的字面量属性。核对补丁后可加 `--apply` 写入。
 
 CI 会对比目标分支，阻止已确认的源码缺陷、新增越层导入，以及超出 100 行预算的函数继续增长。现有超长函数按各文件的长度基线逐步收紧。本地可在安装 `app/quality/analyzers/frontend_analyzer` 的锁定依赖后运行 `python -m app.quality.maintainability origin/main`。
 
-公开仓库修复前后的定位与补丁对比见 [Python 源码缺陷验证](docs/source-quality-evaluation.md)。
+公开仓库修复前后的定位与补丁对比见 [源码缺陷验证](docs/source-quality-evaluation.md)。
 
 ## 快速开始
 
@@ -239,6 +239,7 @@ HSTS；本机 HTTP 验收仅用于确认响应头存在，不能替代真实 TLS
 返回 `status`（`queued` / `running` / `completed` / `failed`）、`stage`、
 `progress`、`file_count`、`total_size`、`score`、`scan_summary` 等。
 `status = failed` 时返回 `error_code` 与脱敏后的 `error_message`。
+任务状态或报告因数据库短时不可用而返回 `503 DATABASE_UNAVAILABLE` 时，网页会在原任务的轮询时限内继续查询并加载报告。
 
 ### 拉取各阶段结果
 

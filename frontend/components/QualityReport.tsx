@@ -153,14 +153,7 @@ function QualityBlockCard({ block }: { block: QualityBlock }) {
         <div className="empty-state">{emptyMessage(block)}</div>
       ) : (
         <>
-          {fixable.some((item) => item.details?.local_repair === "python_tuple_assertion") && (
-            <details style={{ marginTop: "8px" }}>
-              <summary>在本地预览修复补丁</summary>
-              <p>在 VibeCheck 的 backend 目录运行以下命令，把路径换成报告中指出的源文件。</p>
-              <pre><code>python -m app.quality.fix_source /path/to/file.py</code></pre>
-              <p>核对补丁后加上 <code>--apply</code> 写入文件。写入前会重新验证修复。</p>
-            </details>
-          )}
+          <LocalRepairInstructions items={fixable} />
           {fixable.length > 0 && (
             <QualityItemList title="可修复项" group="fixable" items={fixable} />
           )}
@@ -184,6 +177,23 @@ function emptyMessage(block: QualityBlock): string {
     return `该维度不适用：${block.reason_message || "未提供原因。"}`;
   }
   return `该维度未完成/结果不完整：${block.reason_message || "未提供原因。"}`;
+}
+
+function LocalRepairInstructions({ items }: { items: QualityItem[] }) {
+  const modes = new Set(items.map((item) => item.details?.local_repair));
+  const python = modes.has("python_tuple_assertion");
+  const javascript = modes.has("javascript_duplicate_property");
+  if (!python && !javascript) return null;
+
+  return (
+    <details style={{ marginTop: "8px" }}>
+      <summary>在本地预览修复补丁</summary>
+      <p>在 VibeCheck 的 backend 目录运行对应命令，把路径换成报告中指出的源文件。</p>
+      {python && <pre><code>python -m app.quality.fix_source /path/to/file.py</code></pre>}
+      {javascript && <pre><code>python -m app.quality.fix_source /path/to/file.ts</code></pre>}
+      <p>核对补丁后加上 <code>--apply</code> 写入文件。写入前会重新验证修复。</p>
+    </details>
+  );
 }
 
 function QualityItemList({

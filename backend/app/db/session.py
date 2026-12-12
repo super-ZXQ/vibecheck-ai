@@ -10,11 +10,15 @@ Never logs DATABASE_URL credentials.
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
+import socket
 import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -32,6 +36,24 @@ _engine_loop: asyncio.AbstractEventLoop | None = None
 _foreign: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, tuple[AsyncEngine, async_sessionmaker[AsyncSession]]
 ] = weakref.WeakKeyDictionary()
+
+
+def is_database_unavailable(error: BaseException) -> bool:
+    """Recognize temporary connectivity and capacity failures at the API boundary."""
+    if isinstance(error, PoolTimeout):
+        return True
+    if isinstance(error, DBAPIError):
+        if error.connection_invalidated:
+            return True
+        error = error.orig or error
+    if isinstance(error, (ConnectionError, TimeoutError, socket.gaierror)):
+        return True
+    if isinstance(error, OSError) and error.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ETIMEDOUT):
+        return True
+    sqlstate = getattr(error, "sqlstate", None)
+    return isinstance(sqlstate, str) and (
+        sqlstate.startswith("08") or sqlstate in {"53300", "57P01", "57P02", "57P03"}
+    )
 
 
 def _database_url() -> str:

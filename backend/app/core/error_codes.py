@@ -80,6 +80,7 @@ QUALITY_REPORT_INTERNAL_ERROR = "QUALITY_REPORT_INTERNAL_ERROR"
 
 # --- Service lifecycle ---
 SERVICE_RESTARTED = "SERVICE_RESTARTED"
+DATABASE_UNAVAILABLE = "DATABASE_UNAVAILABLE"
 
 # --- Task lifecycle (production-like execution) ---
 TASK_CANCELLED = "TASK_CANCELLED"
@@ -140,6 +141,7 @@ _ERROR_MESSAGES = {
     QUALITY_REPORT_NOT_AVAILABLE: "质量检查报告不可用（任务在质量检查阶段上线前完成，或未生成报告）。",
     QUALITY_REPORT_INTERNAL_ERROR: "质量检查报告读取过程中发生内部错误，请稍后重试。",
     SERVICE_RESTARTED: "服务在任务执行期间重启，请重新提交检测。",
+    DATABASE_UNAVAILABLE: "数据库暂不可用，请稍后重试。",
     TASK_CANCELLED: "任务已取消。",
     DEAD_TASK: "任务多次失败后已终止，不再自动重试。",
     MAX_ATTEMPTS_EXCEEDED: "任务达到最大尝试次数，已终止。",

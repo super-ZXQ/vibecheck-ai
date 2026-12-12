@@ -27,6 +27,7 @@ Prove production-like behavior without claiming distributed-scale capacity:
 | Temp disk full | `OSError` errno 28 | `TEMP_STORAGE_EXHAUSTED`, retry |
 | LLM 429/timeout/invalid | HTTP / parse | Non-blocking fallback templates |
 | Queue overload | pending ≥ max | `429 QUEUE_FULL` |
+| Database unavailable during polling or report loading | Connection failure or pool timeout | `503 DATABASE_UNAVAILABLE`, retry the same task |
 | Cancel mid-flight | Cooperative checks | Terminal `cancelled`, cleanup + BYOK pop |
 
 ## Recovery rules

@@ -20,6 +20,7 @@ SOURCE_FIXTURE = (
     'def check(order):\n    assert (order > 0, "positive only")\n'
     'limits = {(-1, "eu"): 1, (-1, "eu"): 2}\n'
 )
+TYPESCRIPT_FIXTURE = "export const policy = {\n  retries: 2,\n  retries: 2,\n};\n"
 
 
 def compose(*args: str) -> None:
@@ -32,10 +33,12 @@ def get_json(path: str, key: str) -> dict:
         return json.load(response)
 
 
-def submit_upload(key: str, source: str, credential: str | None = None) -> str:
+def submit_upload(key: str, source: str, credential: str | None = None, *, typescript: str | None = None) -> str:
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as project:
         project.writestr("demo/check.py", source)
+        if typescript is not None:
+            project.writestr("demo/policy.ts", typescript)
     boundary = uuid.uuid4().hex
     body = (
         f"--{boundary}\r\n"
@@ -80,9 +83,18 @@ def wait_for_report(path: str, key: str) -> dict:
     raise TimeoutError("Worker did not complete the uploaded task")
 
 
-def verify_database_restart(key: str) -> None:
+def verify_database_restart(path: str, key: str) -> None:
     compose("stop", "--timeout", "2", "postgres")
     try:
+        for endpoint in (path, f"{path}/quality-report"):
+            try:
+                get_json(endpoint, key)
+            except HTTPError as error:
+                assert error.code == 503 and error.headers["Retry-After"] == "2"
+                assert json.load(error)["detail"]["error_code"] == "DATABASE_UNAVAILABLE"
+            else:
+                raise AssertionError(f"{endpoint} responded successfully with PostgreSQL stopped")
+
         # Liveness is independent of the database, but readiness must fail.
         compose("exec", "-T", "worker", "python", "-c", """
 from urllib.error import HTTPError
@@ -101,7 +113,12 @@ with urlopen('http://127.0.0.1:8001/health', timeout=5) as response:
         compose("start", "postgres")
 
     wait_for_readiness(key)
-    task_id = submit_upload(key, 'def check(order):\n    assert order > 0, "positive only"\n')
+    assert get_json(path, key)["status"] == "completed"
+    assert get_json(f"{path}/quality-report", key)["task_id"] == path.rsplit("/", 1)[-1]
+    task_id = submit_upload(
+        key, 'def check(order):\n    assert order > 0, "positive only"\n',
+        typescript="export const policy = { retries: 2 };\n",
+    )
     report = wait_for_report(f"/api/check/{task_id}", key)
     assert report["blocks"]["source_quality"]["items"] == []
 
@@ -142,7 +159,7 @@ asyncio.run(main())
 def verify_recreated_services(key: str) -> str:
     compose("stop", "--timeout", "2", "worker")
     try:
-        task_id = submit_upload(key, SOURCE_FIXTURE, CREDENTIAL_FIXTURE)
+        task_id = submit_upload(key, SOURCE_FIXTURE, CREDENTIAL_FIXTURE, typescript=TYPESCRIPT_FIXTURE)
         path = f"/api/check/{task_id}"
         assert get_json(path, key)["status"] == "pending"
         compose("rm", "--stop", "--force", "worker", "backend", "postgres")
@@ -162,12 +179,15 @@ def main() -> None:
 
     report = wait_for_report(path, key)
     status = get_json(path, key)
-    assert status["file_count"] == 1 and status["total_size"] == len(SOURCE_FIXTURE.encode())
+    assert status["file_count"] == 2 and status["total_size"] == len((SOURCE_FIXTURE + TYPESCRIPT_FIXTURE).encode())
     assert status["top_level_dir"] == "demo"
     defects = report["blocks"]["source_quality"]["items"]
     assert {(defect["rule_id"], defect["evidence"][0]["line_start"]) for defect in defects} == {
-        ("PY_ASSERT_TUPLE", 2), ("PY_DUPLICATE_KEY", 3),
+        ("PY_ASSERT_TUPLE", 2), ("PY_DUPLICATE_KEY", 3), ("JS_DUPLICATE_PROPERTY", 3),
     }
+    duplicate, = [defect for defect in defects if defect["rule_id"] == "JS_DUPLICATE_PROPERTY"]
+    assert duplicate["fixability"] == "diff_only"
+    assert [evidence["line_start"] for evidence in duplicate["evidence"]] == [3, 2]
     repair = get_json(f"{path}/repair-plan", key)
     assert repair["plan_status"] == "complete" and repair["repair_groups"] == []
 
@@ -184,7 +204,7 @@ def main() -> None:
         "verify-cleanup", f"SELECT count(*) FROM task_inputs WHERE task_id = '{task_id}'",
     ], text=True, timeout=10).strip()
     assert count == "0"
-    verify_database_restart(key)
+    verify_database_restart(path, key)
     print("Queued input survived API, Worker and PostgreSQL recreation; encryption, reports and cleanup verified.")
 
 

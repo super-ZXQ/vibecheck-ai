@@ -23,6 +23,9 @@ class SourceIssue:
     length: int = 0
     diagnostic: int | None = None
     editable: bool = False
+    previous_line: int | None = None
+    column: int | None = None
+    previous_column: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,27 +1,7 @@
-"""Tests for task API endpoints and lifecycle — P0-3.
-
-All tests use a temporary SQLite database and mock download/extract.
-No real network requests or GitHub API calls are made.
-No real credentials are used.
-
-Test coverage (14 requirements):
-1. Create task returns UUID and pending
-2. Normal status flow: pending → running → completed
-3. Download failure: pending → running → failed
-4. Extraction failure with temp file cleanup
-5. Non-existent task returns 404
-6. Invalid UUID returns 422
-7. Queue full returns 429
-8. Concurrent execution ≤ 1
-9. Service startup marks running tasks as failed
-10. Service startup marks pending tasks as failed
-11. error_message has no sensitive info
-12. completed and failed tasks have completed_at
-13. Temp files deleted after success
-14. SQLite persistence across reconnect
-"""
+"""Exercise task API behavior against isolated PostgreSQL with synthetic source fixtures."""
 
 import asyncio
+import socket
 import uuid
 from pathlib import Path
 from unittest.mock import patch
@@ -71,6 +51,22 @@ def client(test_db):
     from app.main import app
     with TestClient(app) as c:
         yield c
+
+
+def test_database_connection_failure_has_retryable_response(client, monkeypatch):
+    from app.api import check
+
+    async def temporarily_unavailable(_task_id):
+        raise socket.gaierror(socket.EAI_NONAME, "private database host")
+
+    monkeypatch.setattr(check, "get_task_async", temporarily_unavailable)
+    origin = settings.cors_allowed_origins[0]
+    response = client.get(f"/api/check/{uuid.uuid4()}", headers={"Origin": origin})
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "2"
+    assert response.headers["access-control-allow-origin"] == origin
+    assert response.json()["detail"]["error_code"] == "DATABASE_UNAVAILABLE"
+    assert "private database host" not in response.text
 
 
 @pytest.fixture(autouse=True)

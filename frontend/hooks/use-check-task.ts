@@ -85,6 +85,37 @@ interface PollingSession {
   taskId: string | null;
 }
 
+function isTemporarilyUnavailable(error: unknown): boolean {
+  return error instanceof ApiHttpError && error.statusCode === 503;
+}
+
+function isRetryablePollError(error: unknown): boolean {
+  return error instanceof ApiNetworkError || error instanceof ApiRequestTimeoutError
+    || isTemporarilyUnavailable(error);
+}
+
+function taskErrorMessage(error: unknown): string {
+  if (error instanceof ApiConfigError) return CONFIG_ERROR_MESSAGE;
+  if (error instanceof ApiHttpError) return getErrorMessage(error.errorCode);
+  if (error instanceof ApiNetworkError || error instanceof ApiRequestTimeoutError) return NETWORK_ERROR_MESSAGE;
+  return getErrorMessage("INTERNAL_ERROR");
+}
+
+function showResult<T>(
+  result: PromiseSettledResult<T>,
+  setData: (data: T | null) => void,
+  setStatus: (status: ResultTabStatus) => void,
+) {
+  if (result.status === "fulfilled") {
+    setData(result.value);
+    setStatus("available");
+    return;
+  }
+  const unavailable = result.reason instanceof ApiHttpError && result.reason.statusCode === 409;
+  setData(null);
+  setStatus(unavailable ? "unavailable" : "error");
+}
+
 export function useCheckTask(options?: UseCheckTaskOptions): UseCheckTaskResult {
   const pollIntervalMs = options?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const pollTimeoutMs = options?.pollTimeoutMs ?? DEFAULT_POLL_TIMEOUT_MS;
@@ -207,92 +238,29 @@ export function useCheckTask(options?: UseCheckTaskOptions): UseCheckTaskResult 
       if (!isSessionActive(session)) return;
       setState("loading_results");
 
-      const [resultRes, assessmentRes, repairRes, llmRes, qualityRes] =
-        await Promise.allSettled([
-          getScanResult(id, session.controller.signal),
-          getAssessment(id, session.controller.signal),
-          getRepairPlan(id, session.controller.signal),
-          getLLMAnalysis(id, session.controller.signal),
-          getQualityReport(id, session.controller.signal),
-        ]);
+      const responses = await Promise.allSettled([
+        getScanResult(id, session.controller.signal),
+        getAssessment(id, session.controller.signal),
+        getRepairPlan(id, session.controller.signal),
+        getLLMAnalysis(id, session.controller.signal),
+        getQualityReport(id, session.controller.signal),
+      ]);
 
-      if (!isSessionActive(session)) return;
-      if (
-        [resultRes, assessmentRes, repairRes, llmRes, qualityRes].some(
-          (result) =>
-            result.status === "rejected" &&
-            result.reason instanceof ApiAbortError,
-        )
-      ) {
-        return;
-      }
+      if (!isSessionActive(session) || responses.some(
+        (result) => result.status === "rejected" && result.reason instanceof ApiAbortError,
+      )) return;
+      const unavailable = responses.find(
+        (result) => result.status === "rejected" && isTemporarilyUnavailable(result.reason),
+      );
+      if (unavailable?.status === "rejected") throw unavailable.reason;
 
-      if (resultRes.status === "fulfilled") {
-        setScanResult(resultRes.value);
-        setScanResultStatus("available");
-      } else {
-        setScanResult(null);
-        setScanResultStatus(
-          resultRes.reason instanceof ApiHttpError &&
-            resultRes.reason.statusCode === 409
-            ? "unavailable"
-            : "error",
-        );
-      }
+      const [result, assessment, repair, llm, quality] = responses;
+      showResult(result, setScanResult, setScanResultStatus);
+      showResult(assessment, setAssessment, setAssessmentStatus);
+      showResult(repair, setRepairPlan, setRepairPlanStatus);
+      showResult(llm, setLLMAnalysis, setLLMAnalysisStatus);
+      showResult(quality, setQualityReport, setQualityReportStatus);
 
-      if (assessmentRes.status === "fulfilled") {
-        setAssessment(assessmentRes.value);
-        setAssessmentStatus("available");
-      } else {
-        setAssessment(null);
-        setAssessmentStatus(
-          assessmentRes.reason instanceof ApiHttpError &&
-            assessmentRes.reason.statusCode === 409
-            ? "unavailable"
-            : "error",
-        );
-      }
-
-      if (repairRes.status === "fulfilled") {
-        setRepairPlan(repairRes.value);
-        setRepairPlanStatus("available");
-      } else {
-        setRepairPlan(null);
-        setRepairPlanStatus(
-          repairRes.reason instanceof ApiHttpError &&
-            repairRes.reason.statusCode === 409
-            ? "unavailable"
-            : "error",
-        );
-      }
-
-      if (llmRes.status === "fulfilled") {
-        setLLMAnalysis(llmRes.value);
-        setLLMAnalysisStatus("available");
-      } else {
-        setLLMAnalysis(null);
-        setLLMAnalysisStatus(
-          llmRes.reason instanceof ApiHttpError &&
-            llmRes.reason.statusCode === 409
-            ? "unavailable"
-            : "error",
-        );
-      }
-
-      if (qualityRes.status === "fulfilled") {
-        setQualityReport(qualityRes.value);
-        setQualityReportStatus("available");
-      } else {
-        setQualityReport(null);
-        setQualityReportStatus(
-          qualityRes.reason instanceof ApiHttpError &&
-            qualityRes.reason.statusCode === 409
-            ? "unavailable"
-            : "error",
-        );
-      }
-
-      if (!isSessionActive(session)) return;
       stopSession(session);
       setState("completed");
     },
@@ -340,7 +308,6 @@ export function useCheckTask(options?: UseCheckTaskOptions): UseCheckTaskResult 
         setTaskStatus(status);
 
         if (status.status === "completed") {
-          clearSessionTimers(session);
           await loadResults(id, session);
           return;
         }
@@ -360,29 +327,17 @@ export function useCheckTask(options?: UseCheckTaskOptions): UseCheckTaskResult 
           return;
         }
 
-        if (
-          err instanceof ApiNetworkError ||
-          err instanceof ApiRequestTimeoutError
-        ) {
+        if (isRetryablePollError(err)) {
           scheduleNextPoll();
           return;
         }
 
-        let message: string;
-        if (err instanceof ApiConfigError) {
-          message = CONFIG_ERROR_MESSAGE;
-        } else if (err instanceof ApiHttpError) {
-          message = getErrorMessage(err.errorCode);
-        } else {
-          message = getErrorMessage("INTERNAL_ERROR");
-        }
         stopSession(session);
-        setErrorMessage(message);
+        setErrorMessage(taskErrorMessage(err));
         setState("failed");
       }
     },
     [
-      clearSessionTimers,
       expireSession,
       isSessionActive,
       loadResults,
@@ -457,21 +412,8 @@ export function useCheckTask(options?: UseCheckTaskOptions): UseCheckTaskResult 
           return;
         }
 
-        let message: string;
-        if (err instanceof ApiConfigError) {
-          message = CONFIG_ERROR_MESSAGE;
-        } else if (err instanceof ApiHttpError) {
-          message = getErrorMessage(err.errorCode);
-        } else if (
-          err instanceof ApiNetworkError ||
-          err instanceof ApiRequestTimeoutError
-        ) {
-          message = NETWORK_ERROR_MESSAGE;
-        } else {
-          message = getErrorMessage("INTERNAL_ERROR");
-        }
         stopSession(session);
-        setErrorMessage(message);
+        setErrorMessage(taskErrorMessage(err));
         setState("failed");
       }
     },

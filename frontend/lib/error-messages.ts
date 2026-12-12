@@ -64,6 +64,7 @@ const ERROR_MESSAGES: Record<string, string> = {
 
   // Service lifecycle
   SERVICE_RESTARTED: "服务在任务执行期间重启，请重新提交检测。",
+  DATABASE_UNAVAILABLE: "数据库暂不可用，请稍后重试。",
 
   // Catch-all
   INTERNAL_ERROR: "内部错误，请稍后重试。",

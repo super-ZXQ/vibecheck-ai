@@ -20,6 +20,7 @@ import {
   mockCompletedStatus,
   mockFailedStatus,
   mockPendingStatus,
+  mockQualityReport,
   mockRunningStatus,
   mockTaskStatusSequence,
 } from "./fixtures";
@@ -143,6 +144,47 @@ test.describe("HTTP polling failures", () => {
 // ---------------------------------------------------------------------------
 
 test.describe("Network error retry", () => {
+  test("retries the same task after a temporary database outage", async ({ page }) => {
+    let statusRequests = 0;
+    await page.route(`${API_BASE}/api/check/${TEST_TASK_ID}`, (route) => {
+      statusRequests++;
+      if (statusRequests === 1) {
+        return route.fulfill({
+          status: 503,
+          headers: { "Retry-After": "2" },
+          json: { detail: { error_code: "DATABASE_UNAVAILABLE" } },
+        });
+      }
+      return route.fulfill({ status: 200, json: mockCompletedStatus });
+    });
+    await mockAllResults(page);
+    await page.goto(`/check/${TEST_TASK_ID}`);
+
+    await expect(page.locator(".page-title")).toContainText("检测结果", { timeout: 15_000 });
+    expect(statusRequests).toBe(2);
+    await expect(page).toHaveURL(`/check/${TEST_TASK_ID}`);
+  });
+
+  test("retries result loading after a temporary database outage", async ({ page }) => {
+    await mockTaskStatusSequence(page, [mockCompletedStatus]);
+    await mockAllResults(page);
+    let reportRequests = 0;
+    await page.route(`${API_BASE}/api/check/${TEST_TASK_ID}/quality-report`, (route) => {
+      reportRequests++;
+      if (reportRequests === 1) {
+        return route.fulfill({ status: 503, json: { detail: { error_code: "DATABASE_UNAVAILABLE" } } });
+      }
+      return route.fulfill({ status: 200, json: mockQualityReport });
+    });
+
+    await page.goto(`/check/${TEST_TASK_ID}`);
+
+    await expect.poll(() => reportRequests).toBe(2);
+    await page.getByRole("tab", { name: "质量检查" }).click();
+    await expect(page.locator("#result-panel-quality")).toContainText("前端死代码");
+    await expect(page).toHaveURL(`/check/${TEST_TASK_ID}`);
+  });
+
   test("retries polling after network error and eventually succeeds", async ({ page }) => {
     let callCount = 0;
 

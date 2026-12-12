@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import shutil
 import sys
 
@@ -214,6 +215,41 @@ def test_frontend_parser_checks_plain_typescript_without_executing_it(tmp_path):
     assert [(item.rule_id, item.evidence[0].file_path) for item in block.items] == [("JS_SYNTAX", "broken.ts")]
 
 
+def test_javascript_report_locates_both_definitions_and_previews_a_verified_repair(tmp_path, monkeypatch, capsys):
+    if shutil.which(source_quality.settings.frontend_analyzer_node_bin) is None or not (
+        source_quality._NODE_SCRIPT.parent / "node_modules/ts-morph"
+    ).exists():
+        pytest.skip("trusted TypeScript parser is unavailable")
+    file = tmp_path / "config.ts"
+    source = (
+        'const settings = { label: "猫",\r\n'
+        "  retryCount: 2,\r\n"
+        "  retryCount: 2,\r\n"
+        "}; // keep this comment\r\n"
+    )
+    original = codecs.BOM_UTF8 + source.encode("utf-8")
+    file.write_bytes(original)
+    block = source_quality.analyze_source_quality(RepositoryIndex(tmp_path))
+    item, = block.items
+    assert item.rule_id == "JS_DUPLICATE_PROPERTY"
+    assert [(row.file_path, row.line_start) for row in item.evidence] == [("config.ts", 3), ("config.ts", 2)]
+    assert all("第 3 列" in row.detail for row in item.evidence)
+    assert item.fixability == FIXABILITY_DIFF
+    assert item.details["local_repair"] == "javascript_duplicate_property"
+    assert "retryCount" not in str(item.to_dict())
+
+    monkeypatch.setattr(sys, "argv", ["fix_source", str(file)])
+    assert fix_source() == 0
+    assert "-  retryCount: 2," in capsys.readouterr().out
+    assert file.read_bytes() == original
+
+    monkeypatch.setattr(sys, "argv", ["fix_source", str(file), "--apply"])
+    assert fix_source() == 0
+    repaired = codecs.BOM_UTF8 + source.replace("  retryCount: 2,\r\n  retryCount: 2,", "  retryCount: 2,").encode("utf-8")
+    assert file.read_bytes() == repaired
+    assert source_quality.analyze_source_quality(RepositoryIndex(tmp_path)).items == []
+
+
 def test_gate_blocks_new_length_and_dependencies_and_all_confirmed_defects():
     path = "backend/app/core/config.py"
     limit = FUNCTION_LINE_LIMIT
@@ -223,9 +259,11 @@ def test_gate_blocks_new_length_and_dependencies_and_all_confirmed_defects():
 
     current.dependencies = _imports("from ..api import check\n", path)
     current.add(path, SourceIssue("PY_SYNTAX", 4, 4))
+    current.add("frontend/lib/config.ts", SourceIssue("JS_DUPLICATE_PROPERTY", 5, 5))
     current.add(path, SourceIssue("LONG_FUNCTION", 15, 190, length=limit + 21))
     result = regressions(base, current)
     assert any("PY_SYNTAX" in violation for violation in result)
+    assert "frontend/lib/config.ts:5 JS_DUPLICATE_PROPERTY" in result
     assert any("新增越层依赖 app.api" in violation for violation in result)
     assert any("函数长度退化" in violation for violation in result)
 
