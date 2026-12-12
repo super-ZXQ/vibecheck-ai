@@ -42,6 +42,58 @@ def test_python_checks_invalid_control_flow_beyond_ast_parsing():
     assert issue.rule == "PY_SYNTAX" and issue.line == 1
 
 
+@pytest.mark.parametrize(("source", "expected"), [
+    pytest.param("def missing(\n", [("PY_SYNTAX", 1)], id="unclosed-signature"),
+    pytest.param("return 1\n", [("PY_SYNTAX", 1)], id="return-outside-function"),
+    pytest.param("if True:\npass\n", [("PY_SYNTAX", 2)], id="missing-indentation"),
+    pytest.param("def f():\n    break\n", [("PY_SYNTAX", 2)], id="break-outside-loop"),
+    pytest.param('assert (False, "message")\n', [("PY_ASSERT_TUPLE", 1)], id="tuple-as-condition-and-message"),
+    pytest.param("assert (value,)\n", [("PY_ASSERT_TUPLE", 1)], id="single-item-tuple"),
+    pytest.param("assert (\n    *maybe, sentinel,\n)\n", [("PY_ASSERT_TUPLE", 1)], id="definitely-nonempty-tuple"),
+    pytest.param('assert (flag, "detail"), "outer"\n', [("PY_ASSERT_TUPLE", 1)], id="tuple-with-outer-message"),
+    pytest.param('limits = {"count": 1,\n"count": 2}\n', [("PY_DUPLICATE_KEY", 2)], id="equal-string-keys"),
+    pytest.param("limits = {-1: 1, -1.0: 2}\n", [("PY_DUPLICATE_KEY", 1)], id="equal-negative-keys"),
+    pytest.param("limits = {(+2, ('eu',)): 1, (2.0, ('eu',)): 2}\n", [("PY_DUPLICATE_KEY", 1)], id="equal-tuple-keys"),
+    pytest.param("limits = {True: 1, 1.0: 2}\n", [("PY_DUPLICATE_KEY", 1)], id="equal-bool-numeric-keys"),
+    pytest.param("def f():\n    return 1\n", [], id="return-in-function"),
+    pytest.param("for value in values:\n    break\n", [], id="break-in-loop"),
+    pytest.param("source = 'return 1'\n", [], id="syntax-in-string"),
+    pytest.param("if True:\n    pass\n", [], id="valid-indentation"),
+    pytest.param('assert (value > 0), "positive"\n', [], id="parenthesized-condition-with-message"),
+    pytest.param("assert (*values,)\n", [], id="possibly-empty-starred-tuple"),
+    pytest.param("assert ()\n", [], id="empty-tuple"),
+    pytest.param('assert (value > 0 and other > 0), "positive"\n', [], id="compound-condition"),
+    pytest.param("limits = {1: 0, '1': 1}\n", [], id="distinct-numeric-and-string-keys"),
+    pytest.param("limits = {(-1, 'eu'): 1, (-1, 'us'): 2}\n", [], id="distinct-tuple-keys"),
+    pytest.param("limits = {**defaults, 'count': 1}\n", [], id="dict-unpacking"),
+    pytest.param("limits = {first(): 1, second(): 2}\n", [], id="unknown-dynamic-keys"),
+])
+def test_labelled_python_source_diagnostics(source, expected):
+    assert [(issue.rule, issue.line) for issue in inspect_python(source)] == expected
+
+
+def test_labelled_javascript_source_diagnostics():
+    if shutil.which(source_quality.settings.frontend_analyzer_node_bin) is None or not (
+        source_quality._NODE_SCRIPT.parent / "node_modules/ts-morph"
+    ).exists():
+        pytest.skip("trusted TypeScript parser is unavailable")
+    files = [
+        (".ts", "const value: number = ;"),
+        (".mjs", "export const = 1;"),
+        (".tsx", "const page = <main></aside>;"),
+        (".js", "const obj = { x: };"),
+        (".ts", "const value: number = 42;"),
+        (".mjs", 'export const example = "const value: number = ;";'),
+        (".tsx", "const page = <main>{answer ?? 0}</main>;"),
+        (".js", "const obj = { get x() { return 42; }, set x(value) {} };"),
+    ]
+    issues, skipped, truncated = source_quality.inspect_javascript(files, timeout=5)
+    assert not skipped and not truncated
+    assert [(index, item.rule, item.line) for index, item in issues] == [
+        (0, "JS_SYNTAX", 1), (1, "JS_SYNTAX", 1), (2, "JS_SYNTAX", 1), (3, "JS_SYNTAX", 1),
+    ]
+
+
 def test_verified_repair_preserves_comments_and_asserts_the_condition():
     code = 'def check(value):\n    assert (value > 0, "必须为正数"), "outer"\n'
     unchanged, count = repair_python_assertions(code)
@@ -113,3 +165,16 @@ def test_gate_blocks_new_length_and_dependencies_and_all_confirmed_defects():
     assert any("PY_SYNTAX" in violation for violation in result)
     assert any("新增越层依赖 app.api" in violation for violation in result)
     assert any("函数长度退化" in violation for violation in result)
+
+
+def test_gate_checks_local_runtime_imports_and_skips_type_only_imports():
+    path = "backend/app/core/config.py"
+    source = """from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from app.api.check import CancelResponse
+
+def get_runner():
+    from ..services import background_runner
+    return background_runner
+"""
+    assert _imports(source, path) == {(path, "app.services"): 6}

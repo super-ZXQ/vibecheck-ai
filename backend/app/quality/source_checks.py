@@ -6,7 +6,7 @@ import ast
 import io
 import re
 import tokenize
-from collections.abc import Iterator
+from collections.abc import Hashable, Iterator
 from dataclasses import dataclass
 
 FUNCTION_LINE_LIMIT = 100
@@ -38,12 +38,19 @@ def decode_python_source(content: bytes) -> tuple[str, str]:
     return content.decode(encoding), encoding
 
 
-def _literal_key(node: ast.expr | None) -> str | bytes | int | float | complex | None:
+def _literal_key(node: ast.expr) -> Hashable:
     if isinstance(node, ast.Constant) and (
-        node.value is None or isinstance(node.value, (str, bytes, int, float, complex))
+        node.value is None or node.value is Ellipsis
+        or isinstance(node.value, (str, bytes, int, float, complex))
     ):
         return node.value
-    raise ValueError("key is not a scalar literal")
+    if isinstance(node, ast.Tuple):
+        return tuple(_literal_key(element) for element in node.elts)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.operand, ast.Constant):
+        value = node.operand.value
+        if isinstance(value, (int, float, complex)) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            return -value if isinstance(node.op, ast.USub) else +value
+    raise ValueError("key is not a supported literal")
 
 
 def _duplicate_literal_keys(node: ast.Dict) -> Iterator[ast.expr]:

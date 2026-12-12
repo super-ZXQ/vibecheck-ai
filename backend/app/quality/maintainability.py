@@ -6,6 +6,7 @@ import argparse
 import ast
 import subprocess
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from importlib.util import resolve_name
 from pathlib import Path, PurePosixPath
@@ -72,6 +73,18 @@ def _sources(root: Path, revision: str | None):
         yield name, suffix, data
 
 
+def _runtime_imports(source: str) -> Iterator[ast.Import | ast.ImportFrom]:
+    pending: list[ast.AST] = [ast.parse(source)]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            yield node
+        elif isinstance(node, ast.If) and ast.unparse(node.test) in {"TYPE_CHECKING", "typing.TYPE_CHECKING"}:
+            pending.extend(reversed(node.orelse))
+        else:
+            pending.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
 def _imports(source: str, path: str) -> dict[tuple[str, str], int]:
     parts = PurePosixPath(path).parts
     if len(parts) < 4 or parts[2] not in _FORBIDDEN_LAYERS:
@@ -80,19 +93,16 @@ def _imports(source: str, path: str) -> dict[tuple[str, str], int]:
     package = ".".join(parts[1:-1])
     violations: dict[tuple[str, str], int] = {}
 
-    for instruction in ast.parse(source).body:
+    for instruction in _runtime_imports(source):
         if isinstance(instruction, ast.Import):
             imported = [alias.name for alias in instruction.names]
-        elif isinstance(instruction, ast.ImportFrom):
+        else:
             module = instruction.module or ""
             if instruction.level:
                 module = resolve_name("." * instruction.level + module, package)
             imported = [module]
             if module == "app":
                 imported = [f"app.{alias.name}" for alias in instruction.names]
-        else:
-            continue
-
         for module in imported:
             target = module.split(".", 2)
             if len(target) >= 2 and target[0] == "app" and target[1] in forbidden:
