@@ -13,7 +13,6 @@
 import { expect, test } from "@playwright/test";
 
 import {
-  API_BASE,
   TEST_TASK_ID,
   mockFailedStatus,
   mockTaskStatus,
@@ -69,5 +68,14 @@ test.describe("Upload guidance", () => {
     const card = page.locator(".upload-card");
     await expect(card).toHaveClass(/upload-card-highlight/);
     await expect(page.getByText("或上传本地文件检测")).toBeVisible();
+  });
+
+  test("expired input offers a direct path to upload the project again", async ({ page }) => {
+    await mockFailedWithCode(page, "UPLOAD_INPUT_EXPIRED");
+    await page.goto(`/check/${TEST_TASK_ID}`);
+
+    await page.getByRole("link", { name: "重新上传项目" }).click();
+    await expect(page).toHaveURL(/\/\?upload=1$/);
+    await expect(page.locator(".upload-card")).toHaveClass(/upload-card-highlight/);
   });
 });

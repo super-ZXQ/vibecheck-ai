@@ -9,9 +9,8 @@ Two accepted shapes (backend is authoritative; frontend convenience only):
   (browser ``webkitRelativePath``). Every relative path is validated with
   the tarball member-name validator and the tree is rebuilt on disk.
 
-All content is staged under ``settings.tmp_dir/upload-{task_id}`` (tmpfs),
-never persisted to the database, and removed by the background runner
-after the scan completes.
+All content is staged in the upload root (tmpfs in production). The worker
+removes the source after the task finishes. The database stores only metadata.
 
 Security:
 - Never executes any uploaded code.
@@ -21,8 +20,12 @@ Security:
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import logging
 import tarfile
+import threading
+from contextlib import suppress
 from pathlib import Path
 
 from fastapi import UploadFile
@@ -38,8 +41,10 @@ from app.core.safe_extract import (
     ExtractionError,
     _validate_member_name,
     cleanup_temp_dir,
+    prepare_extract_dest,
     safe_extract,
 )
+from app.core.task_handoff import upload_root
 from app.core.zip_extract import safe_extract_zip, sniff_archive_type
 
 logger = logging.getLogger(__name__)
@@ -64,7 +69,23 @@ class UploadError(Exception):
 
 def upload_source_dir(task_id: str) -> Path:
     """Directory where upload content for a task is staged."""
-    return Path(settings.tmp_dir) / f"upload-{task_id}"
+    return upload_root() / f"upload-{task_id}"
+
+
+async def stage_upload(task_id: str, mode: str, files: list[UploadFile]) -> None:
+    """Validate the source and publish it atomically on the handoff mount."""
+    temporary = prepare_extract_dest(upload_root())
+    try:
+        if mode == "archive" and len(files) == 1:
+            await store_archive_upload(files[0], temporary)
+        elif mode == "folder" and files:
+            await store_folder_upload(files, temporary)
+        else:
+            raise UploadError(INVALID_UPLOAD, "Invalid upload mode or file count")
+        temporary.rename(upload_source_dir(task_id))
+    except BaseException:
+        await asyncio.to_thread(cleanup_temp_dir, temporary)
+        raise
 
 
 def _map_extraction_error(error: ExtractionError) -> UploadError:
@@ -130,22 +151,25 @@ async def store_archive_upload(
                 f"(limit: {settings.max_archive_size} bytes)",
             )
 
-    data = bytes(chunks)
+    extract = safe_extract_zip if sniffed == "zip" else safe_extract
+    cancelled = threading.Event()
+    extraction = asyncio.create_task(asyncio.to_thread(extract, bytes(chunks), dest_root, cancel_event=cancelled))
     try:
-        if sniffed == "zip":
-            safe_extract_zip(data, dest_root)
-        else:
-            safe_extract(data, dest_root)
-    except tarfile.TarError:
-        cleanup_temp_dir(dest_root)
-        raise UploadError(INVALID_UPLOAD, "Malformed archive")
-    except ExtractionError as e:
-        cleanup_temp_dir(dest_root)
-        raise _map_extraction_error(e)
-    except Exception as e:
-        logger.error("Unexpected upload extraction failure: %s", type(e).__name__)
-        cleanup_temp_dir(dest_root)
-        raise UploadError(UNSAFE_ARCHIVE, "Upload could not be processed")
+        await asyncio.shield(extraction)
+    except asyncio.CancelledError:
+        cancelled.set()
+        with suppress(Exception):
+            await extraction
+        raise
+    except tarfile.TarError as error:
+        raise UploadError(INVALID_UPLOAD, "Malformed archive") from error
+    except ExtractionError as error:
+        raise _map_extraction_error(error) from error
+    except Exception as error:
+        if isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        logger.error("Unexpected upload extraction failure: %s", type(error).__name__)
+        raise UploadError(UNSAFE_ARCHIVE, "Upload could not be processed") from error
 
 
 async def store_folder_upload(

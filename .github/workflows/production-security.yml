@@ -82,71 +82,38 @@ jobs:
           docker compose -f docker-compose.production.yml run --rm --no-deps \
             backend alembic upgrade head
 
-      - name: Start production stack
-        shell: bash
+      - name: Start production stack and wait for readiness
         run: |
-          set -euo pipefail
-          # Start backend first (postgres already healthy + migrated),
-          # then frontend. Avoid depends_on blocking obscuring backend logs.
-          docker compose -f docker-compose.production.yml up -d --no-deps backend
-          docker compose -f docker-compose.production.yml up -d --no-deps frontend
+          docker compose -f docker-compose.production.yml up -d --wait --wait-timeout 120 \
+            backend worker frontend
           docker compose -f docker-compose.production.yml ps
-          backend_logs="$(docker compose -f docker-compose.production.yml logs backend 2>&1 || true)"
-          echo "$backend_logs"
-          if ! echo "$backend_logs" | grep -q 'Application startup complete'; then
-            # Allow a short window for uvicorn to finish starting.
-            for attempt in {1..20}; do
-              backend_logs="$(docker compose -f docker-compose.production.yml logs backend 2>&1 || true)"
-              echo "$backend_logs" | grep -q 'Application startup complete' && break
-              sleep 1
-            done
-          fi
-
-      - name: Wait for healthy services
-        shell: bash
-        run: |
-          for attempt in {1..60}; do
-            backend_health="$(
-              docker inspect --format='{{.State.Health.Status}}' \
-                "$(docker compose -f docker-compose.production.yml ps -q backend)"
-            )"
-            frontend_health="$(
-              docker inspect --format='{{.State.Health.Status}}' \
-                "$(docker compose -f docker-compose.production.yml ps -q frontend)"
-            )"
-            if [[ "$backend_health" == "healthy" && "$frontend_health" == "healthy" ]]; then
-              exit 0
-            fi
-            sleep 2
-          done
-          docker compose -f docker-compose.production.yml ps
-          docker compose -f docker-compose.production.yml logs
-          exit 1
 
       - name: Verify container runtime isolation
         shell: bash
         run: |
-          backend_id="$(docker compose -f docker-compose.production.yml ps -q backend)"
-          frontend_id="$(docker compose -f docker-compose.production.yml ps -q frontend)"
+          for service in backend worker frontend; do
+            container_id="$(docker compose -f docker-compose.production.yml ps -q "$service")"
+            test "$(docker compose -f docker-compose.production.yml exec -T "$service" id -u)" != "0"
+            test "$(docker inspect --format='{{.HostConfig.ReadonlyRootfs}}' "$container_id")" == "true"
+            docker inspect --format='{{json .HostConfig.CapDrop}}' "$container_id" |
+              grep --fixed-strings '"ALL"'
+            docker inspect --format='{{json .HostConfig.SecurityOpt}}' "$container_id" |
+              grep --fixed-strings 'no-new-privileges:true'
+          done
 
-          test "$(docker compose -f docker-compose.production.yml exec -T backend id -u)" != "0"
-          test "$(docker compose -f docker-compose.production.yml exec -T frontend id -u)" != "0"
-          test "$(
-            docker inspect --format='{{.HostConfig.ReadonlyRootfs}}' \
-              "$backend_id"
-          )" == "true"
-          test "$(
-            docker inspect --format='{{.HostConfig.ReadonlyRootfs}}' \
-              "$frontend_id"
-          )" == "true"
-          docker inspect --format='{{json .HostConfig.CapDrop}}' "$backend_id" |
-            grep --fixed-strings '"ALL"'
-          docker inspect --format='{{json .HostConfig.CapDrop}}' "$frontend_id" |
-            grep --fixed-strings '"ALL"'
-          docker inspect --format='{{json .HostConfig.SecurityOpt}}' "$backend_id" |
-            grep --fixed-strings 'no-new-privileges:true'
-          docker inspect --format='{{json .HostConfig.SecurityOpt}}' "$frontend_id" |
-            grep --fixed-strings 'no-new-privileges:true'
+          backend_id="$(docker compose -f docker-compose.production.yml ps -q backend)"
+          worker_id="$(docker compose -f docker-compose.production.yml ps -q worker)"
+          test "$(docker inspect --format='{{len .HostConfig.PortBindings}}' "$worker_id")" == "0"
+          for service in backend worker; do
+            test "$(
+              docker compose -f docker-compose.production.yml exec -T "$service" \
+                stat -f -c '%T' /run/vibecheck-handoff
+            )" == "tmpfs"
+            test "$(
+              docker compose -f docker-compose.production.yml exec -T "$service" \
+                stat -c '%a' /run/vibecheck-handoff
+            )" == "700"
+          done
 
           tmpfs_options="$(
             docker inspect --format='{{index .HostConfig.Tmpfs "/tmp"}}' \
@@ -322,41 +289,8 @@ jobs:
             exit 1
           fi
 
-      - name: Verify PostgreSQL persistence across restart
-        shell: bash
-        run: |
-          task_id="$(
-            docker compose -f docker-compose.production.yml exec -T backend \
-              python -c \
-              "from app.services.task_manager import create_task; print(create_task('https://github.com/octocat/Hello-World', 'octocat', 'Hello-World').id)"
-          )"
-          task_id="$(echo "$task_id" | tr -d '\r')"
-          test -n "$task_id"
-
-          # Row must exist in PostgreSQL (architecture no longer uses SQLite files).
-          pg_hit="$(
-            docker compose -f docker-compose.production.yml exec -T postgres \
-              psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc \
-              "SELECT id FROM tasks WHERE id = '$task_id'"
-          )"
-          test "$pg_hit" == "$task_id"
-
-          docker compose -f docker-compose.production.yml restart backend
-          for attempt in {1..30}; do
-            backend_health="$(
-              docker inspect --format='{{.State.Health.Status}}' \
-                "$(docker compose -f docker-compose.production.yml ps -q backend)"
-            )"
-            if [[ "$backend_health" == "healthy" ]]; then
-              break
-            fi
-            sleep 2
-          done
-          test "$backend_health" == "healthy"
-          curl --fail --silent \
-            --header 'Host: 127.0.0.1' \
-            "http://localhost:8000/api/check/$task_id" |
-            grep --fixed-strings "\"task_id\":\"$task_id\""
+      - name: Verify cross-service upload and report after API restart
+        run: python3 tests/smoke_production_worker.py
 
       - name: Show production logs on failure
         if: failure()

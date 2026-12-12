@@ -1,5 +1,36 @@
 name: vibecheck-production
 
+x-python-runtime: &python-runtime
+  build:
+    context: ./backend
+    dockerfile: Dockerfile.production
+  image: vibecheck-backend:production
+  init: true
+  restart: unless-stopped
+  environment: &python-environment
+    APP_ENV: production
+    PRODUCTION_CONFIG_CONFIRMED: "true"
+    DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-vibecheck}"
+    TMP_DIR: /tmp/vibecheck
+    TASK_HANDOFF_DIR: /run/vibecheck-handoff
+    CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:?set CORS_ALLOWED_ORIGINS}"
+    TRUSTED_HOSTS: "${TRUSTED_HOSTS:?set TRUSTED_HOSTS}"
+    MAX_SINGLE_FILE_SIZE: "${MAX_SINGLE_FILE_SIZE:-26214400}"
+    MAX_RUNNING_TASKS: "${MAX_RUNNING_TASKS:-2}"
+  depends_on:
+    postgres:
+      condition: service_healthy
+  volumes:
+    - task_handoff:/run/vibecheck-handoff
+  read_only: true
+  tmpfs:
+    - /tmp:size=${BACKEND_TMPFS_SIZE:-320m},mode=1777
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 256
+
 services:
   postgres:
     image: postgres:16
@@ -19,34 +50,12 @@ services:
       - no-new-privileges:true
 
   backend:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile.production
-    image: vibecheck-backend:production
-    init: true
-    restart: unless-stopped
+    <<: *python-runtime
     ports:
       - "${BACKEND_BIND_ADDRESS:-127.0.0.1}:${BACKEND_PORT:-8000}:8000"
     environment:
-      APP_ENV: production
-      PRODUCTION_CONFIG_CONFIRMED: "true"
-      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-vibecheck}"
-      TMP_DIR: /tmp/vibecheck
-      CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:?set CORS_ALLOWED_ORIGINS}"
-      TRUSTED_HOSTS: "${TRUSTED_HOSTS:?set TRUSTED_HOSTS}"
-      GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
-      MAX_SINGLE_FILE_SIZE: "${MAX_SINGLE_FILE_SIZE:-26214400}"
-    depends_on:
-      postgres:
-        condition: service_healthy
-    read_only: true
-    tmpfs:
-      - /tmp:size=${BACKEND_TMPFS_SIZE:-320m},mode=1777
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    pids_limit: 256
+      <<: *python-environment
+      TASK_SERVICE_ROLE: api
     healthcheck:
       test:
         [
@@ -55,6 +64,25 @@ services:
           "-c",
           "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/ready', timeout=2).read()",
         ]
+      interval: 10s
+      timeout: 3s
+      start_period: 20s
+      retries: 5
+
+  worker:
+    <<: *python-runtime
+    environment:
+      <<: *python-environment
+      TASK_SERVICE_ROLE: worker
+      GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
+      DOWNLOAD_PROXY: "${DOWNLOAD_PROXY:-}"
+      LLM_ENABLED: "${LLM_ENABLED:-false}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      LLM_BASE_URL: "${LLM_BASE_URL:-}"
+      LLM_MODEL: "${LLM_MODEL:-}"
+    command: ["uvicorn", "app.worker:app", "--host", "0.0.0.0", "--port", "8001", "--workers", "1", "--no-server-header"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/ready', timeout=2).read()"]
       interval: 10s
       timeout: 3s
       start_period: 20s
@@ -103,3 +131,9 @@ services:
 
 volumes:
   postgres_data:
+  task_handoff:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=${TASK_HANDOFF_TMPFS_SIZE:-320m},uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec"

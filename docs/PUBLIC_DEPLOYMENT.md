@@ -1,18 +1,16 @@
 # Public Deployment Notes
 
-## Capability statement (must stay honest)
+## Deployment scope
 
 VibeCheck production mode is:
 
-- **Single-instance bounded concurrency** (default `MAX_RUNNING_TASKS=2`,
-  one uvicorn worker — see "Task execution knobs")
-- **PostgreSQL 16** persistence — not a distributed queue, no broker
-- Safe input handling + reliable background tasks as the engineering core
-- **Not** LangGraph / RAG / Text-to-SQL / Kafka / Kubernetes
+- API and Worker services run independently on one Docker host.
+- PostgreSQL 16 persists tasks and reports and enforces the shared
+  `MAX_RUNNING_TASKS` limit (default 2).
+- Staged uploads use a private `tmpfs` volume shared by API and Worker.
 
-Load and fault numbers in docs come from **local synthetic** experiments and
-**mocked** GitHub/LLM failures — not live business traffic — unless a future
-deployment record says otherwise.
+Load and fault results in the documentation come from synthetic experiments
+and mocked GitHub and LLM failures.
 
 ## Schema migration
 
@@ -23,7 +21,7 @@ applied. Apply migrations before starting the backend:
 ```
 docker compose --env-file production.env -f docker-compose.production.yml up -d --wait postgres
 docker compose --env-file production.env -f docker-compose.production.yml run --build --rm backend alembic upgrade head
-docker compose --env-file production.env -f docker-compose.production.yml up --build -d --wait backend frontend
+docker compose --env-file production.env -f docker-compose.production.yml up --build -d --wait backend worker frontend
 ```
 
 An incomplete schema prevents startup. Run step 2 before starting the API or
@@ -107,11 +105,15 @@ clients could then spoof `X-Forwarded-For` and bypass the per-IP limit.
 | `GET /api/health` | Liveness |
 | `GET /api/ready` | DB readiness + dependency degradation |
 | `GET /metrics` | Prometheus text (no high-cardinality labels) |
+| Worker `GET /health`, `GET /ready`, `GET /metrics` | Internal process liveness, DB readiness, and execution metrics |
 
 ## BYOK
 
-User LLM keys are process-memory only. After restart they are gone; scan
-results remain valid; LLM stage falls back to templates with `source=fallback`.
+User LLM keys pass from API to Worker through the private `tmpfs` volume in
+production. Finished tasks release their credential file. The whole stack
+stopping or the Docker host restarting clears the files. Persisted scan
+results remain available, and new LLM stages use their configured fallback
+when the task credential is missing.
 
 ## Task ownership header
 

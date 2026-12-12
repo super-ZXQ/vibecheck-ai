@@ -20,7 +20,9 @@ Coverage:
 14. Staged upload content is removed after processing
 """
 
+import errno
 import io
+import shutil
 import stat
 import zipfile
 
@@ -126,6 +128,37 @@ def make_project_zip() -> bytes:
 
 class TestUploadSuccess:
     """ZIP / tar.gz / folder uploads that run to completion."""
+
+    def test_staging_capacity_error_cleans_up_and_returns_retryable_status(self, client, monkeypatch):
+        from app.core.task_handoff import upload_root
+
+        def full_volume(_data, destination, **_kwargs):
+            destination.mkdir(parents=True)
+            raise OSError(errno.ENOSPC, "synthetic private path")
+
+        monkeypatch.setattr("app.services.upload_service.safe_extract_zip", full_volume)
+        response = client.post("/api/check/upload", files={"file": ("demo.zip", make_project_zip())})
+        assert response.status_code == 503
+        assert response.json()["detail"]["error_code"] == "TASK_HANDOFF_UNAVAILABLE"
+        assert "synthetic private path" not in response.text
+        assert not list(upload_root().iterdir())
+        assert task_manager.get_pending_count() == 0
+
+    @pytest.mark.asyncio
+    async def test_lost_staged_upload_fails_without_retry(self, client, monkeypatch):
+        monkeypatch.setattr(settings, "max_task_attempts", 3)
+        response = client.post("/api/check/upload", files={"file": ("demo.zip", make_project_zip())})
+        assert response.status_code == 202
+        task_id = response.json()["task_id"]
+        shutil.rmtree(upload_source_dir(task_id))
+
+        claimed = await task_manager.claim_next_pending_async("lost-upload-worker")
+        assert claimed is not None and claimed.id == task_id
+        await background_runner._process_task(task_id, claimed.worker_id)
+        task = await task_manager.get_task_async(task_id)
+        assert task is not None and task.status == "failed"
+        assert task.error_code == "UPLOAD_INPUT_EXPIRED"
+        assert task.attempt_count == 1 and task.next_attempt_at is None
 
     @pytest.mark.asyncio
     async def test_uploaded_source_defect_has_persisted_evidence_and_repair_status(self, client):

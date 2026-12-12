@@ -19,7 +19,7 @@
 - **源码缺陷检查**。报告定位 Python、JavaScript、TypeScript 的语法错误，以及 Python 恒真断言、重复字典键和超长函数。支持对可验证的单行元组断言生成本地补丁。覆盖不完整时，报告会标明缺失范围。
 - **修复计划**：按维度分组的可复制修复指令，支持一键复制整段 Agent Prompt，并提供「不会自动执行」免责声明。
 - **LLM 分析**：基于非阻断式分析生成修复建议，结果不可用时自动回退到模板。
-- **每用户 LLM 配置**：用户可在页头填写自己的 LLM API Key / Base URL / 模型，凭据仅存于浏览器 localStorage，随检测请求以 `X-LLM-*` 请求头发送，后端仅在进程内存中用于本次检测的 LLM 分析阶段，不落库、不记录日志、不返回给任何调用方，任务结束即释放。
+- **每用户 LLM 配置**：用户可在页头填写自己的 LLM API Key / Base URL / 模型。浏览器从 localStorage 读取凭据，随检测请求以 `X-LLM-*` 请求头发送。生产后端通过私有内存卷交给 Worker，仅用于本次检测，任务结束即清理。
 - **检测历史**：浏览器本地持久化的检测记录卡片化展示，失败任务标注「检测失败」。
 - **结果导出**：将检测结果导出为 JSON 报告文件（含扫描、评估、修复计划与 AI 分析）。
 - **本地上传通道**：支持上传 `.zip` / `.tar.gz` 压缩包或本地文件夹替代 GitHub 下载（压缩包 ≤ 50 MB，解压总量 ≤ 200 MB，单文件 ≤ 25 MB，文件数 ≤ 2000）。
@@ -40,11 +40,11 @@
 | 后端测试 | pytest（PostgreSQL service container） |
 | 任务执行 | **PostgreSQL-backed durable bounded task execution** |
 | Claim | `SELECT ... FOR UPDATE SKIP LOCKED` + lease/heartbeat |
-| 运行 | Docker Compose（frontend + backend + postgres） |
+| 运行 | Docker Compose（生产部署含 frontend、API、Worker 和 PostgreSQL） |
 
 ## 核心架构：可靠任务执行链路
 
-亮点不是「用了 PostgreSQL」，而是 **在没有 Celery / Redis / Kafka 的前提下，用数据库原语完成 multi-worker-safe 的后台任务**。
+API 服务提交任务与读取报告，Worker 服务执行扫描与恢复过期任务。两者通过 PostgreSQL 交接任务状态，用事务和行锁协调 Worker 的领取与重试。
 
 ```
 任务队列
@@ -67,16 +67,12 @@ Retry / Recovery / Cancel / Dedup
 | 读写路径 | Route → Service → Repository → SQLAlchemy 2 AsyncSession → PostgreSQL |
 | Schema | Alembic 为唯一权威；生产路径不 `create_all` |
 
-## 任务执行能力（诚实声明）
-
-工程主线仍是 **安全仓库扫描 + 可靠后台任务**，不是 LangGraph/RAG/Celery 集群。
+## 任务执行能力
 
 - **multi-worker-safe database task claiming**（PostgreSQL `SKIP LOCKED` + lease fencing）
 - 有界并发、原子领取、lease/心跳/恢复、有界重试、去重、取消、Prometheus
-- **不使用 Celery/Redis/Kafka**：V1 不需要 broker；`SKIP LOCKED` + lease 足够演示可靠任务
-- Schema 变更走 **Alembic**，不在生产 `create_all` 偷偷建表
-- BYOK LLM Key 仍只在进程内存，**不进 PostgreSQL**
-- SQLite **不是**正式运行库（最多用于极少数隔离单测）
+- **Alembic** 管理生产 Schema，API 与 Worker 启动时分别验证迁移结果
+- 用户自带的 LLM 配置和上传源码通过同机私有 `tmpfs` 交接，任务状态和报告保存在 PostgreSQL
 
 ### 数据库与任务配置
 
@@ -91,7 +87,7 @@ Retry / Recovery / Cancel / Dedup
 | `RATE_LIMIT_IP_PER_MINUTE` / `RATE_LIMIT_IP_BURST` | 10 / 5，单 IP 令牌桶，超限返回 `429 RATE_LIMITED` |
 | `RATE_LIMIT_SUBMITTER_PER_MINUTE` / `RATE_LIMIT_SUBMITTER_BURST` | 3 / 2，单浏览器归属键令牌桶 |
 
-开发 compose 会启动 PostgreSQL healthcheck；backend `depends_on: service_healthy`。
+开发 Compose 保留 `combined` 模式，由同一进程提供 API 和执行任务。生产 Compose 单独运行 `api` 和 `worker` 角色。
 迁移：`cd backend && alembic upgrade head`。
 
 **兼容层说明**：`database._get_connection()` 等仅为测试/过渡兼容 facade，生产主路径是 Route → Service → Repository → SQLAlchemy AsyncSession → PostgreSQL。
@@ -150,11 +146,11 @@ docker compose \
   -f docker-compose.production.yml \
   run --build --rm backend alembic upgrade head
 
-# 4. 启动并验证前后端服务
+# 4. 启动并验证 API、Worker 和前端
 docker compose \
   --env-file production.env \
   -f docker-compose.production.yml \
-  up --build -d --wait backend frontend
+  up --build -d --wait backend worker frontend
 curl http://localhost:8000/api/ready
 curl http://localhost:3000/health
 ```
@@ -165,18 +161,15 @@ curl http://localhost:3000/health
 `TRUSTED_HOSTS`。不得删除 `127.0.0.1`，否则后端会在启动时拒绝配置，容器
 健康检查也无法通过。
 
-后端使用内存中的 `/tmp` 保存下载的压缩包和解压目录；两者与运行开销可能
-同时占用临时空间。`BACKEND_TMPFS_SIZE` 不得低于最大压缩包（50 MB）与最大
-解压大小（200 MB）之和，并应保留额外余量，默认值为 `320m`。生产配置
-缺失、使用默认数据库路径或对远程来源使用 HTTP 时，后端会拒绝启动。
+API 由 `app.main:app` 提供公开端点。Worker 由 `app.worker:app` 启动，容器内部提供 `/health`、`/ready`、`/metrics`，端口仅供容器网络访问。部署目标为单台 Docker 主机，可按需用 `--scale worker=N` 运行多个 Worker，所有实例共用 PostgreSQL 的 `MAX_RUNNING_TASKS` 并发上限。
+
+API 和每个 Worker 分别拥有内存中的 `/tmp`，由 `BACKEND_TMPFS_SIZE` 配置，默认 `320m`。Worker 的容量应覆盖同时处理的下载压缩包（每个最多 50 MB）、解压内容（每个最多 200 MB）及运行开销。API 使用独立的上传缓冲区。
 
 单个仓库文件的解压上限默认为 25 MB，可通过 `MAX_SINGLE_FILE_SIZE` 下调或
 上调，但硬上限为 50 MB。超过独立 1 MB 扫描上限的文件只会安全解压并记录为
 跳过，不会读入规则扫描；压缩包 50 MB 与解压总量 200 MB 的限制保持不变。
 
-本地上传的压缩包与文件夹同样写入 `/tmp` 临时目录，`BACKEND_TMPFS_SIZE`
-的计算已包含上传上限（压缩包 50 MB + 解压总量 200 MB）；上传任务在完成或
-失败后立即清理临时目录。
+API 校验上传后将解压内容发布到同机的私有共享内存卷，容量由 `TASK_HANDOFF_TMPFS_SIZE` 配置，默认 `320m`。按同时排队、接收和执行的上传总量预留容量。任务结束后清理暂存内容。只重启一个服务且另一服务仍挂载内存卷时，待处理上传仍可读取。整个栈停机或宿主机重启会清空内存卷，未处理的本地上传将显示 `UPLOAD_INPUT_EXPIRED`，需要重新上传。已保存的报告仍可查询。
 
 生产响应会发送 HSTS 头，但浏览器只会在服务经过 HTTPS 反向代理访问时执行
 HSTS；本机 HTTP 验收仅用于确认响应头存在，不能替代真实 TLS 部署验证。

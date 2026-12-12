@@ -9,7 +9,7 @@ P2-3 Robustness:
 
 Security:
 - Never follows symlinks during temp cleanup.
-- Only deletes files/dirs under settings.tmp_dir (root_resolved check).
+- Only deletes files/dirs under local scratch or the shared handoff.
 - Expired task cleanup deletes rows from all tables atomically.
 - Errors are logged but never raised to the caller.
 """
@@ -29,6 +29,7 @@ from pathlib import Path
 from sqlalchemy import delete, select
 
 from app.core.config import settings
+from app.core.task_handoff import upload_root
 from app.db.models import (
     AssessmentResultRow,
     LlmAnalysisResultRow,
@@ -39,6 +40,7 @@ from app.db.models import (
 )
 from app.db.repositories.tasks import STATUS_PENDING, STATUS_RUNNING, TERMINAL_STATUSES
 from app.db.session import get_session_factory
+from app.services.llm_user_config import prune_shared_credentials
 from app.services.upload_service import LOCAL_UPLOAD_PREFIX
 
 logger = logging.getLogger(__name__)
@@ -49,19 +51,25 @@ _task_creation_counter: int = 0
 
 
 def cleanup_residual_temp_files(protected_upload_ids: Collection[str] = ()) -> int:
-    """Remove stale temp files and directories from settings.tmp_dir.
+    """Remove stale files from local scratch and shared upload staging."""
+    roots = dict.fromkeys((Path(settings.tmp_dir), upload_root()))
+    removed = sum(_cleanup_temp_root(root, protected_upload_ids) for root in roots)
+    prune_shared_credentials()
+    return removed
+
+
+def _cleanup_temp_root(tmp_root: Path, protected_upload_ids: Collection[str]) -> int:
+    """Remove stale temp files and directories from the selected root.
 
     Called on startup to clean up after process crashes. Removes:
     - Download files (download-*.tar.gz)
     - Extraction directories (task-*/)
 
-    Only entries untouched for temp_file_ttl_seconds are removed. Every worker
-    shares this tmp root, so an unconditional sweep would delete the download
-    and extract directories another worker is using right now.
+    Only entries untouched for temp_file_ttl_seconds are removed. Submitted
+    uploads are protected by their task state while workers share the root.
 
     Returns the number of items removed.
     """
-    tmp_root = Path(settings.tmp_dir)
     if not tmp_root.exists():
         return 0
 

@@ -65,13 +65,13 @@ async def init_db_async() -> None:
     Alembic owns the production schema. Running create_all alongside it gives
     two schema authorities: whichever starts first wins, and a later
     ``alembic upgrade head`` then fails on tables create_all already made.
-    Production therefore only verifies the schema and fails fast if migrations
-    were not applied.
+    Production and split services verify the schema and fail fast if
+    migrations were not applied.
     """
     global _initialized
     if _initialized:
         return
-    if settings.app_env == "production":
+    if settings.app_env == "production" or settings.task_service_role != "combined":
         await _async_check_ready()
     else:
         await _create_all_async()

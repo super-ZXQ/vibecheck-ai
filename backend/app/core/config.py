@@ -4,6 +4,7 @@ Sensitive values (GitHub Token, LLM API Key) are read from environment variables
 and NEVER hardcoded. This module is the single source of truth for all limits.
 """
 
+from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlsplit
 
@@ -53,6 +54,8 @@ class Settings(BaseSettings):
     # --- Runtime environment ---
     app_env: Literal["development", "test", "production"] = "development"
     production_config_confirmed: bool = False
+    task_service_role: Literal["combined", "api", "worker"] = "combined"
+    task_handoff_dir: Path | None = None
 
     # --- GitHub download ---
     github_token: str | None = None  # Optional, read from env GITHUB_TOKEN
@@ -204,9 +207,8 @@ class Settings(BaseSettings):
 
     # --- Temp directory ---
     tmp_dir: str = "/tmp/vibecheck"  # isolated temp root
-    # Startup cleanup only removes entries older than this. Every worker uses
-    # the same shared tmp root, so a shorter TTL would let one worker's startup
-    # delete another worker's in-flight download/extract directories.
+    # Age limit for abandoned scratch and handoff files. Active uploads
+    # remain protected by their task state.
     temp_file_ttl_seconds: int = Field(default=3600, ge=60)
 
     # --- Database ---
@@ -220,7 +222,7 @@ class Settings(BaseSettings):
     db_max_overflow: int = Field(default=10, ge=0, le=100)
     db_pool_recycle_seconds: int = Field(default=1800, ge=60)
 
-    # --- Task queue / dispatcher (single-instance bounded concurrency) ---
+    # --- Task queue / dispatcher ---
     max_pending_tasks: int = 5  # max pending tasks in queue
     max_running_tasks: int = Field(default=2, ge=1, le=32)  # bounded concurrency
 
@@ -368,6 +370,14 @@ class Settings(BaseSettings):
                 seen.add(host)
                 hosts.append(host)
         return hosts
+
+    @model_validator(mode="after")
+    def validate_task_service_role(self) -> "Settings":
+        if self.task_service_role != "combined" and self.task_handoff_dir is None:
+            raise ValueError("split task services require task_handoff_dir")
+        if self.task_handoff_dir is not None and not self.task_handoff_dir.is_absolute():
+            raise ValueError("task_handoff_dir must be an absolute path")
+        return self
 
     @model_validator(mode="after")
     def validate_production_configuration(self) -> "Settings":

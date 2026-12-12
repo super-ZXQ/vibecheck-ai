@@ -1,11 +1,27 @@
 # Task Execution Model
 
-VibeCheck uses **PostgreSQL-backed durable bounded task execution** with
-**multi-worker-safe database claiming**. It is **not** a Celery/distributed
-broker queue.
+VibeCheck uses a bounded PostgreSQL task queue. PostgreSQL transactions and
+`SELECT ... FOR UPDATE SKIP LOCKED` coordinate work across worker processes.
 
-**Claim correctness boundary:** PostgreSQL transaction + `SELECT ... FOR UPDATE
-SKIP LOCKED` (SQLite `BEGIN IMMEDIATE` was the pre-upgrade boundary).
+## Service boundaries
+
+| Service | Responsibilities |
+| --- | --- |
+| API (`app.main:app`, role `api`) | Validate submissions, atomically admit tasks, request cancellation, serve persisted status and reports |
+| Worker (`app.worker:app`, role `worker`) | Claim jobs, renew leases, scan sources, publish reports, recover expired leases, clean temporary resources |
+| PostgreSQL | Durable task state, leases, concurrency limit, results |
+
+Production Compose runs the services separately on one Docker host. Both
+Python services verify the migrated schema at startup. A same-host private
+`tmpfs` volume holds staged uploads and task-scoped LLM overrides. Each
+worker has its own scratch space. The `combined` role runs the API and worker
+in one process for local development.
+
+The worker exposes internal `/health`, `/ready` and `/metrics`. A database
+connection failure during a queue poll is retried. Once the connection is
+back, the worker can claim tasks and recover expired leases again. When the
+whole stack or host restarts, pending local uploads whose staged input was
+lost terminate with `UPLOAD_INPUT_EXPIRED`; completed reports persist.
 
 ## Status machine
 
@@ -29,9 +45,8 @@ completed/failed/cancelled/dead → ∅
 ## Schema authority
 
 - **Alembic** owns the PostgreSQL schema (`alembic upgrade head`)
-- `create_all` is only for isolated tests / local smoke, never `production`
-- Runtime default is `postgresql+asyncpg://...`; SQLite is not a production
-  database in this architecture
+- `create_all` is reserved for isolated tests and combined local development
+- The production database uses `postgresql+asyncpg://...`
 
 ## Atomic claim (PostgreSQL)
 
@@ -207,23 +222,15 @@ GitHub more than needed for SHA resolution when a completed twin exists.
   `rowcount`.
 - **Runtime reaper**: dispatcher periodically calls
   `recover_expired_tasks_async()` (`LEASE_REAPER_SECONDS`, must be ≤ lease).
-- **Cleanup boundary**: only VibeCheck-named dirs under `settings.tmp_dir`.
+- **Cleanup boundary**: VibeCheck-named directories under service scratch or
+  the shared upload root.
 - **Streaming download**: GitHub tarball uses `httpx.AsyncClient.stream()`.
 
-## Why not Celery?
+## Deployment scope
 
-Broker + worker fleet + complex routing is unnecessary for V1. PostgreSQL
-`SKIP LOCKED` + lease + heartbeat + bounded retry gives reliable task execution
-with one less moving part.
-
-## Honest capability statement
-
-- **PostgreSQL-backed durable bounded task execution**, single-instance
-  bounded concurrency
+- Independently deployed API and workers on the same Docker host, with a
+  shared concurrency budget in PostgreSQL
 - **Multi-worker-safe database claiming** (`SKIP LOCKED` + lease fencing)
-- **Anonymous per-browser task ownership** (`X-Submitter-Key`) — scoping, not
-  authentication: there are no accounts, and a key is only as secret as the
-  browser that holds it
-- Not a Celery/Kafka distributed queue and not horizontally scalable
-- Load/fault experiments use local synthetic repos and mocks — not production
-  traffic
+- **Anonymous per-browser task ownership** (`X-Submitter-Key`); the browser
+  must keep its key private
+- Load and fault tests use synthetic repositories and simulated failures

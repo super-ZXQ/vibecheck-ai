@@ -1,28 +1,21 @@
-"""In-memory per-task LLM configuration store.
-
-SECURITY:
-- Stores the caller-supplied LLM credentials (API key, base URL, model)
-  ONLY in process memory. NEVER persisted to PostgreSQL, disk, or logs.
-- Entries are bound to a task_id, cleaned up when the task finishes, and
-  pruned by a hard TTL as a safety net for tasks that never complete.
-- A process restart clears everything; no sensitive data survives.
-- The API key is never logged, never returned to any caller, and never
-  written to any response.
-
-THREADING:
-- FastAPI handlers (event loop) and the background runner (worker thread)
-  access this store concurrently. All operations go through one lock.
-"""
+"""Temporary per-task credentials in process memory or a private tmpfs."""
 
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
+import os
 import re
 import socket
+import tempfile
 import threading
 import time
+import uuid
+from pathlib import Path
 from urllib.parse import urlsplit
+
+from app.core.task_handoff import credential_root
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +45,63 @@ _RESERVED_HOST_SUFFIXES = (
 
 _LOCK = threading.Lock()
 _STORE: dict[str, dict] = {}
+
+
+class TaskCredentialError(Exception):
+    """Temporary credentials could not be staged for the worker."""
+
+
+def _credential_file(root: Path, task_id: str) -> Path:
+    return root / f"{uuid.UUID(task_id)}.json"
+
+
+def _write_shared_config(root: Path, task_id: str, config: dict[str, str]) -> None:
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".credential-", dir=root, delete=False) as stream:
+            staged = Path(stream.name)
+            json.dump(config, stream, ensure_ascii=False)
+        staged.replace(_credential_file(root, task_id))
+    except (OSError, ValueError):
+        raise TaskCredentialError("temporary credentials could not be staged") from None
+    finally:
+        if staged is not None:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove temporary credential staging file")
+
+
+def _read_shared_config(path: Path) -> dict[str, str] | None:
+    try:
+        with path.open("rb") as stream:
+            if time.time() - os.fstat(stream.fileno()).st_mtime > _USER_CONFIG_TTL_SECONDS:
+                return None
+            value = json.loads(stream.read(16_384))
+        fields = ("api_key", "base_url", "model")
+        if isinstance(value, dict) and all(isinstance(value.get(field), str) for field in fields):
+            return {field: value[field] for field in fields}
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def prune_shared_credentials() -> int:
+    """Expire shared entries and count live task configurations."""
+    root = credential_root()
+    if root is None:
+        return 0
+    live = 0
+    for pattern in ("*.json", ".credential-*"):
+        for path in root.glob(pattern):
+            try:
+                if time.time() - path.lstat().st_mtime > _USER_CONFIG_TTL_SECONDS:
+                    path.unlink()
+                elif pattern == "*.json":
+                    live += 1
+            except OSError:
+                continue
+    return live
 
 
 def _prune_locked() -> None:
@@ -153,14 +203,14 @@ def store_user_config(
         logger.warning("User LLM base URL rejected for task %s", task_id)
         return False
 
-    with _LOCK:
-        _prune_locked()
-        _STORE[task_id] = {
-            "api_key": api_key,
-            "base_url": base_url,
-            "model": model,
-            "_created": time.monotonic(),
-        }
+    config = {"api_key": api_key, "base_url": base_url, "model": model}
+    root = credential_root()
+    if root is not None:
+        _write_shared_config(root, task_id, config)
+    else:
+        with _LOCK:
+            _prune_locked()
+            _STORE[task_id] = {**config, "_created": time.monotonic()}
     return bool(api_key and base_url and model)
 
 
@@ -169,6 +219,12 @@ def get_user_config(task_id: str) -> dict | None:
 
     Returns a copy with the private "_created" key removed. Never raises.
     """
+    root = credential_root()
+    if root is not None:
+        try:
+            return _read_shared_config(_credential_file(root, task_id))
+        except ValueError:
+            return None
     with _LOCK:
         _prune_locked()
         entry = _STORE.get(task_id)
@@ -187,6 +243,15 @@ def pop_user_config(task_id: str) -> dict | None:
     Called by the background runner when a task finishes (success or
     failure) so credentials never outlive the task.
     """
+    root = credential_root()
+    if root is not None:
+        try:
+            path = _credential_file(root, task_id)
+            config = _read_shared_config(path)
+            path.unlink(missing_ok=True)
+            return config
+        except (OSError, ValueError):
+            return None
     with _LOCK:
         _prune_locked()
         entry = _STORE.pop(task_id, None)
@@ -206,7 +271,9 @@ def clear_user_configs() -> None:
 
 
 def count_user_configs() -> int:
-    """Number of live entries — for testing only."""
+    """Number of live entries across the configured store."""
+    if credential_root() is not None:
+        return prune_shared_credentials()
     with _LOCK:
         _prune_locked()
         return len(_STORE)

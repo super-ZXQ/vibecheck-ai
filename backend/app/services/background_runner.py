@@ -56,6 +56,7 @@ from app.core.error_codes import (
     SCAN_TIMEOUT,
     TEMP_STORAGE_EXHAUSTED,
     UNSAFE_ARCHIVE,
+    UPLOAD_INPUT_EXPIRED,
     get_error_message,
 )
 from app.core.github import (
@@ -72,6 +73,7 @@ from app.core.safe_extract import (
     prepare_extract_dest,
     safe_extract_to_temp,
 )
+from app.core.task_handoff import upload_root
 from app.scanner.sensitive import scan_directory
 from app.services import metrics as metrics_mod
 from app.services.assessment_service import (
@@ -246,11 +248,11 @@ def _stat_directory(path: Path) -> ExtractionResult:
     )
 
 
-def _cleanup_task_dir(task_id: str, path: str | Path | None) -> bool:
-    """Delete a task-scoped temp path only under settings.tmp_dir.
+def _cleanup_task_dir(task_id: str, path: str | Path | None, *, root: Path | None = None) -> bool:
+    """Delete a task-scoped temp path only under its configured root.
 
     Production policy:
-    - target must resolve strictly under settings.tmp_dir
+    - target must resolve strictly under the configured root
     - directory name must match a VibeCheck-created prefix
     - filesystem roots and system-temp trees are always rejected
     """
@@ -258,7 +260,7 @@ def _cleanup_task_dir(task_id: str, path: str | Path | None) -> bool:
         return True
     try:
         target = Path(path).resolve()
-        tmp_root = Path(settings.tmp_dir).resolve()
+        tmp_root = (root or Path(settings.tmp_dir)).resolve()
         if target == tmp_root or target.parent == target:
             logger.error("Refusing to clean unsafe temp path for task")
             metrics_mod.inc_counter("vibecheck_cleanup_failures_total")
@@ -296,7 +298,7 @@ async def cleanup_terminal_task_resources(task_id: str, *, is_upload: bool) -> b
     if not is_upload:
         return True
     return await asyncio.shield(
-        asyncio.to_thread(_cleanup_task_dir, task_id, upload_source_dir(task_id))
+        asyncio.to_thread(_cleanup_task_dir, task_id, upload_source_dir(task_id), root=upload_root())
     )
 
 
@@ -314,7 +316,8 @@ async def _heartbeat_loop(
         try:
             ok = await touch_heartbeat_async(task_id, claim_token)
             if not ok and claim_token is not None:
-                # Lost ownership — stop renewing; pipeline fencing will halt work.
+                if await is_cancel_requested_async(task_id):
+                    _get_cancel_event(task_id).set()
                 return
         except Exception:
             logger.warning("Heartbeat update failed for task %s", task_id)
@@ -698,7 +701,7 @@ async def _process_task(task_id: str, claim_token: str | None = None) -> None:
                     "Upload source directory missing for task %s", task_id
                 )
                 await fail_or_retry_async(
-                    task_id, INTERNAL_ERROR, get_error_message(INTERNAL_ERROR),
+                    task_id, UPLOAD_INPUT_EXPIRED, get_error_message(UPLOAD_INPUT_EXPIRED),
                     worker_id=claim_token,
                 )
                 return
@@ -991,16 +994,17 @@ async def _dispatcher_loop() -> None:
 
             claimed = None
             claim_token = None
-            if await has_claimable_pending_async():
-                try:
+            try:
+                if await has_claimable_pending_async():
                     # Unique claim token per claim — never reuse process id.
                     claim_token = make_worker_id("claim")
                     claimed = await claim_next_pending_async(claim_token)
                     if claimed is None:
                         claim_token = None
-                except Exception as e:
-                    logger.error("Claim failed: %s", type(e).__name__)
-                    claim_token = None
+            except Exception as e:
+                logger.warning("Queue probe or claim failed: %s", type(e).__name__)
+                await asyncio.sleep(max(0.5, poll))
+                continue
 
             if claimed is None:
                 await asyncio.sleep(poll)
@@ -1064,6 +1068,8 @@ async def _safe_fail(task_id: str, claim_token: str | None) -> None:
 async def start_dispatcher() -> None:
     """Start the bounded-concurrency dispatcher (idempotent)."""
     global _dispatcher_task, _stopping
+    if settings.task_service_role == "api":
+        raise RuntimeError("the API service cannot run the task dispatcher")
     if _dispatcher_task is not None and not _dispatcher_task.done():
         return
     _stopping = False
@@ -1103,6 +1109,8 @@ async def trigger_queue_processing() -> None:
     - otherwise: start the long-lived bounded-concurrency dispatcher.
     """
     global _is_processing
+    if settings.task_service_role == "api":
+        return
     if settings.app_env == "test":
         _is_processing = True
         try:

@@ -109,14 +109,15 @@ export default function CheckPage() {
 
   // --- Failed ---
   if (state === "failed") {
+    const uploadExpired = taskStatus?.error_code === "UPLOAD_INPUT_EXPIRED";
     return (
       <main className="container">
         <h1 className="page-title">检测失败</h1>
         {errorMessage && <ErrorState message={errorMessage} />}
         {isUploadGuidanceCode(taskStatus?.error_code) && <UploadGuidance />}
         <div className="page-header-actions">
-          <Link href="/" className="btn btn-primary">
-            重新检测
+          <Link href={uploadExpired ? "/?upload=1" : "/"} className="btn btn-primary">
+            {uploadExpired ? "重新上传项目" : "重新检测"}
           </Link>
           <Link href="/" className="btn btn-secondary">
             返回首页
