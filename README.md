@@ -4,20 +4,22 @@
 
 项目上线体检工具 — 面向 Vibe Coding 与 AI 编程初学者。
 
-用户提交公开 GitHub 仓库地址，系统读取代码与文档，从五个维度检查项目是否适合正式上线，输出阻断项评分、风险清单与可复制的修复指令。
+用户提交公开 GitHub 仓库地址或上传本地项目，系统从五个维度检查代码与文档，给出上线判定、优先修复项和可复制的修复指令。
 
 **Stack:** Next.js · FastAPI · PostgreSQL 16 · SQLAlchemy 2 Async · Alembic · Docker
 
 ## 功能特性
 
 - **五个扫描维度**：敏感信息安全、未完成内容、可部署性与生产配置、基础安全、文档一致性。
-- **阻断项评分**：0–100 分制，含评分明细、评分上限与加权扣分说明；只有「敏感信息安全」维度的阻断风险计入评分，未完成内容、可部署性、基础安全、文档一致性仅展示问题、暂不计入（加权综合评分尚未实现）。
+- **上线判定与复检**。敏感信息阻断、Dockerfile 缺少有效 `FROM` 和支持的部署配置无法解析会阻断上线。证据不完整时提示人工核查。优先项附定位和验证方法。提交修复版后，可按文件和规则查看已解决、仍存在和新增的阻断项。
+- **敏感信息评分**。0–100 分，按敏感信息安全维度的阻断风险计算，报告提供明细和封顶依据。上线判定基于静态扫描，实际部署仍需验证构建和运行。
 - **检测流程可视化**：下载 → 解压 → 扫描 → 评估 → 修复 → 分析，六步进度指示 + 实时百分比与文件/大小统计。
 - **发现问题清单**：按严重程度分级，支持按维度筛选、按严重性筛选、关键词搜索与分页。
 - **安全评估**：默认折叠的评分明细与评分上限，逐条可展开查看依据。
+- **源码缺陷检查**。定位 Python、JavaScript 和 TypeScript 的语法问题和超长函数，检查 Python 恒真断言、重复字典键、同名方法覆盖和 JS/TS 重复对象属性。可预览元组断言及相邻同值字面量属性的修复补丁，报告会标出覆盖缺口。
 - **修复计划**：按维度分组的可复制修复指令，支持一键复制整段 Agent Prompt，并提供「不会自动执行」免责声明。
 - **LLM 分析**：基于非阻断式分析生成修复建议，结果不可用时自动回退到模板。
-- **每用户 LLM 配置**：用户可在页头填写自己的 LLM API Key / Base URL / 模型，凭据仅存于浏览器 localStorage，随检测请求以 `X-LLM-*` 请求头发送，后端仅在进程内存中用于本次检测的 LLM 分析阶段，不落库、不记录日志、不返回给任何调用方，任务结束即释放。
+- **每用户 LLM 配置**：用户可在页头填写自己的 LLM API Key / Base URL / 模型。浏览器从 localStorage 读取凭据，随检测请求以 `X-LLM-*` 请求头发送。生产后端通过私有内存卷交给 Worker，仅用于本次检测，任务结束即清理。
 - **检测历史**：浏览器本地持久化的检测记录卡片化展示，失败任务标注「检测失败」。
 - **结果导出**：将检测结果导出为 JSON 报告文件（含扫描、评估、修复计划与 AI 分析）。
 - **本地上传通道**：支持上传 `.zip` / `.tar.gz` 压缩包或本地文件夹替代 GitHub 下载（压缩包 ≤ 50 MB，解压总量 ≤ 200 MB，单文件 ≤ 25 MB，文件数 ≤ 2000）。
@@ -38,11 +40,11 @@
 | 后端测试 | pytest（PostgreSQL service container） |
 | 任务执行 | **PostgreSQL-backed durable bounded task execution** |
 | Claim | `SELECT ... FOR UPDATE SKIP LOCKED` + lease/heartbeat |
-| 运行 | Docker Compose（frontend + backend + postgres） |
+| 运行 | Docker Compose（生产部署含 frontend、API、Worker 和 PostgreSQL） |
 
 ## 核心架构：可靠任务执行链路
 
-亮点不是「用了 PostgreSQL」，而是 **在没有 Celery / Redis / Kafka 的前提下，用数据库原语完成 multi-worker-safe 的后台任务**。
+API 服务提交任务与读取报告，Worker 服务执行扫描与恢复过期任务。两者通过 PostgreSQL 交接任务状态，用事务和行锁协调 Worker 的领取与重试。
 
 ```
 任务队列
@@ -59,22 +61,18 @@ Retry / Recovery / Cancel / Dedup
 | 环节 | 做法 |
 | --- | --- |
 | 入队 | 有界 pending / running；满则 `429 QUEUE_FULL`；同仓运行中任务 coalesce |
-| Claim | `SELECT ... FOR UPDATE SKIP LOCKED` + 每次 claim 唯一 `worker_id` 围栏令牌 |
+| Claim | PostgreSQL 事务锁统一分配并发名额，`FOR UPDATE SKIP LOCKED` 领取任务并生成独立租约令牌 |
 | 存活 | lease 超时 + heartbeat；dispatcher 周期 reaper 回收过期任务 |
-| 纠错 | 有界重试、失败恢复、幂等取消、结果去重（`reused_from_task_id`） |
+| 纠错 | 结果写入和租约校验在同一事务。重新领取任务时清理上次报告，避免混用不同次的结果 |
 | 读写路径 | Route → Service → Repository → SQLAlchemy 2 AsyncSession → PostgreSQL |
 | Schema | Alembic 为唯一权威；生产路径不 `create_all` |
 
-## 任务执行能力（诚实声明）
-
-工程主线仍是 **安全仓库扫描 + 可靠后台任务**，不是 LangGraph/RAG/Celery 集群。
+## 任务执行能力
 
 - **multi-worker-safe database task claiming**（PostgreSQL `SKIP LOCKED` + lease fencing）
 - 有界并发、原子领取、lease/心跳/恢复、有界重试、去重、取消、Prometheus
-- **不使用 Celery/Redis/Kafka**：V1 不需要 broker；`SKIP LOCKED` + lease 足够演示可靠任务
-- Schema 变更走 **Alembic**，不在生产 `create_all` 偷偷建表
-- BYOK LLM Key 仍只在进程内存，**不进 PostgreSQL**
-- SQLite **不是**正式运行库（最多用于极少数隔离单测）
+- **Alembic** 管理生产 Schema，API 与 Worker 启动时分别验证迁移结果
+- 上传源码和任务级 LLM 配置加密后与任务一同写入 PostgreSQL，API 和 Worker 各用独立的临时目录
 
 ### 数据库与任务配置
 
@@ -82,19 +80,27 @@ Retry / Recovery / Cancel / Dedup
 | --- | --- |
 | `DATABASE_URL` | `postgresql+asyncpg://user:pass@host:5432/db` |
 | `MAX_PENDING_TASKS` | 5，满则 `429 QUEUE_FULL` |
-| `MAX_RUNNING_TASKS` | 2，有界并发 |
+| `MAX_RUNNING_TASKS` | 2，同一 PostgreSQL 数据库内所有调度进程共享的执行上限 |
 | `TASK_LEASE_SECONDS` / `TASK_HEARTBEAT_SECONDS` | lease / 心跳 |
 | `MAX_TASK_ATTEMPTS` | 3 |
 | `LEASE_REAPER_SECONDS` | 30，运行期 lease 回收 |
 | `RATE_LIMIT_IP_PER_MINUTE` / `RATE_LIMIT_IP_BURST` | 10 / 5，单 IP 令牌桶，超限返回 `429 RATE_LIMITED` |
 | `RATE_LIMIT_SUBMITTER_PER_MINUTE` / `RATE_LIMIT_SUBMITTER_BURST` | 3 / 2，单浏览器归属键令牌桶 |
 
-开发 compose 会启动 PostgreSQL healthcheck；backend `depends_on: service_healthy`。
+开发 Compose 保留 `combined` 模式，由同一进程提供 API 和执行任务。生产 Compose 单独运行 `api` 和 `worker` 角色。
 迁移：`cd backend && alembic upgrade head`。
 
 **兼容层说明**：`database._get_connection()` 等仅为测试/过渡兼容 facade，生产主路径是 Route → Service → Repository → SQLAlchemy AsyncSession → PostgreSQL。
 
 **Windows 本地 Docker 限制**：在部分 Windows + Docker Desktop 环境，`uvicorn`/asyncpg 可能出现 event loop/proactor 启动问题；此时可用 compose 启动 PostgreSQL，再在主机进程内运行 backend 完成业务验证。CI 与 Linux 容器环境不受此限制。
+
+## 本地修复与维护性门禁
+
+在 `backend` 目录运行 `python -m app.quality.fix_source /path/to/file.py` 或将路径换成 JS/TS 源文件，预览修复补丁。Python 补丁会重新编译并核对断言，JS/TS 补丁会重新解析并核对重复定义是否消失。JS/TS 补丁适用于相邻且键和值完全一致的字面量属性。核对补丁后可加 `--apply` 写入。
+
+CI 会对比目标分支，阻止已确认的源码缺陷、新增越层导入，以及超出 100 行预算的函数继续增长。现有超长函数按各文件的长度基线逐步收紧。本地可在安装 `app/quality/analyzers/frontend_analyzer` 的锁定依赖后运行 `python -m app.quality.maintainability origin/main`。
+
+公开仓库修复前后的定位与补丁对比见 [源码缺陷验证](docs/source-quality-evaluation.md)。
 
 ## 快速开始
 
@@ -128,7 +134,8 @@ Next.js 开发服务器。
 ```bash
 # 1. 复制并检查公开地址、CORS 与 Host 白名单
 cp production.env.example production.env
-# 编辑 production.env，替换 PostgreSQL 占位密码
+# 编辑 production.env，替换 PostgreSQL 占位密码并填入生成的 TASK_HANDOFF_KEY
+python3 -c 'import secrets; print(secrets.token_hex(32))'
 
 # 2. 启动 PostgreSQL，等待数据库就绪
 docker compose \
@@ -142,11 +149,11 @@ docker compose \
   -f docker-compose.production.yml \
   run --build --rm backend alembic upgrade head
 
-# 4. 启动并验证前后端服务
+# 4. 启动并验证 API、Worker 和前端
 docker compose \
   --env-file production.env \
   -f docker-compose.production.yml \
-  up --build -d --wait backend frontend
+  up --build -d --wait backend worker frontend
 curl http://localhost:8000/api/ready
 curl http://localhost:3000/health
 ```
@@ -157,18 +164,17 @@ curl http://localhost:3000/health
 `TRUSTED_HOSTS`。不得删除 `127.0.0.1`，否则后端会在启动时拒绝配置，容器
 健康检查也无法通过。
 
-后端使用内存中的 `/tmp` 保存下载的压缩包和解压目录；两者与运行开销可能
-同时占用临时空间。`BACKEND_TMPFS_SIZE` 不得低于最大压缩包（50 MB）与最大
-解压大小（200 MB）之和，并应保留额外余量，默认值为 `320m`。生产配置
-缺失、使用默认数据库路径或对远程来源使用 HTTP 时，后端会拒绝启动。
+API 由 `app.main:app` 提供公开端点。Worker 由 `app.worker:app` 启动，容器内部提供 `/health`、`/ready`、`/metrics`，端口仅供容器网络访问。Compose 可用 `--scale worker=N` 启动多个 Worker，共用 PostgreSQL 的 `MAX_RUNNING_TASKS` 并发上限。独立部署的服务需连接同一数据库并使用同一个 `TASK_HANDOFF_KEY`。
+
+API 和每个 Worker 分别拥有内存中的 `/tmp`，由 `BACKEND_TMPFS_SIZE` 配置，默认 `640m`。Worker 的容量应覆盖同时处理的下载压缩包（每个最多 50 MB）、解压内容（每个最多 200 MB）及运行开销。API 的容量应覆盖并发上传的缓冲和临时解压内容。
 
 单个仓库文件的解压上限默认为 25 MB，可通过 `MAX_SINGLE_FILE_SIZE` 下调或
 上调，但硬上限为 50 MB。超过独立 1 MB 扫描上限的文件只会安全解压并记录为
 跳过，不会读入规则扫描；压缩包 50 MB 与解压总量 200 MB 的限制保持不变。
 
-本地上传的压缩包与文件夹同样写入 `/tmp` 临时目录，`BACKEND_TMPFS_SIZE`
-的计算已包含上传上限（压缩包 50 MB + 解压总量 200 MB）；上传任务在完成或
-失败后立即清理临时目录。
+API 校验上传后按块加密源码，和任务记录一起提交。Worker 从数据库恢复源码，重试期间保留暂存，任务进入终态时在同一事务中删除暂存记录。保留 PostgreSQL 数据卷和交接密钥时，API、Worker 和数据库容器重建后仍能处理已接收的上传。数据库容量应覆盖排队和执行中上传的总大小以及 PostgreSQL 的 WAL 开销。
+
+从共享内存卷版本升级时，先处理旧版本队列中的本地上传，再停止旧 API 和 Worker，应用 `0007_task_inputs` 迁移后启动新服务。[生产部署说明](docs/PUBLIC_DEPLOYMENT.md)
 
 生产响应会发送 HSTS 头，但浏览器只会在服务经过 HTTPS 反向代理访问时执行
 HSTS；本机 HTTP 验收仅用于确认响应头存在，不能替代真实 TLS 部署验证。
@@ -233,6 +239,7 @@ HSTS；本机 HTTP 验收仅用于确认响应头存在，不能替代真实 TLS
 返回 `status`（`queued` / `running` / `completed` / `failed`）、`stage`、
 `progress`、`file_count`、`total_size`、`score`、`scan_summary` 等。
 `status = failed` 时返回 `error_code` 与脱敏后的 `error_message`。
+任务状态或报告因数据库短时不可用而返回 `503 DATABASE_UNAVAILABLE` 时，网页会在原任务的轮询时限内继续查询并加载报告。
 
 ### 拉取各阶段结果
 
@@ -329,7 +336,7 @@ pytest -v
 
 ## 安全设计
 
-- 敏感信息仅在 VibeCheck 服务端隔离临时目录内处理，不发送第三方 LLM，不保存完整原文，任务结束后删除临时文件。
+- 生产上传内容只在服务私有临时目录中以明文处理，任务交接在 PostgreSQL 中使用加密暂存。LLM 分析使用脱敏结果，任务结束时删除暂存记录并清理临时文件。
 - 所有密钥检测测试使用无权限合成测试字符串，不使用任何真实有效密钥。
 - 安全下载仅接受 github.com 标准地址，跳转白名单仅 github.com 与 codeload.github.com。
 - 解压时拒绝路径穿越、符号链接、硬链接、设备文件、FIFO、Socket 及异常路径。

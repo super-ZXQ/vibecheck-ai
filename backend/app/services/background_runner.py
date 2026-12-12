@@ -1,4 +1,4 @@
-"""Background task dispatcher — single-instance bounded concurrency.
+"""Background task dispatcher with a shared PostgreSQL concurrency limit.
 
 Concurrency model:
 - Dispatcher loop continuously fills free execution slots (max_running_tasks).
@@ -12,10 +12,8 @@ Concurrency model:
 - Cancel is cooperative: workers check cancellation between stages.
 - Crash recovery: recover_expired_tasks_async() re-queues expired leases.
 
-Honest capability statement (README):
-This is **single-instance bounded concurrency** on PostgreSQL — not a
-distributed queue. The per-claim token fences status writes; DB transactions
-are the correctness boundary for claim/recover.
+The database serializes slot allocation across dispatcher instances.
+The per-claim token fences status transitions and report transactions.
 
 Pipeline stages:
   download → extract → scan → persist → assess → repair → llm → completed
@@ -30,8 +28,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 import time
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import settings
 from app.core.error_codes import (
@@ -56,8 +59,10 @@ from app.core.error_codes import (
     SCAN_RESULT_PERSIST_FAILED,
     SCAN_RESULT_TOO_LARGE,
     SCAN_TIMEOUT,
+    TASK_HANDOFF_UNAVAILABLE,
     TEMP_STORAGE_EXHAUSTED,
     UNSAFE_ARCHIVE,
+    UPLOAD_INPUT_EXPIRED,
     get_error_message,
 )
 from app.core.github import (
@@ -70,10 +75,10 @@ from app.core.safe_extract import (
     ExtractionError,
     ExtractionResult,
     cleanup_temp_dir,
-    consume_extract,
     prepare_extract_dest,
     safe_extract_to_temp,
 )
+from app.core.task_handoff import upload_root
 from app.scanner.sensitive import scan_directory
 from app.services import metrics as metrics_mod
 from app.services.assessment_service import (
@@ -88,7 +93,7 @@ from app.services.cleanup_service import (
     cleanup_stale_temp_files_async,
 )
 from app.services.llm_service import generate_and_save_llm_analysis
-from app.services.llm_user_config import get_user_config, pop_user_config
+from app.services.llm_user_config import pop_user_config
 from app.services.quality_service import run_quality_checks
 from app.services.repair_service import (
     RepairPlanInternalError,
@@ -96,6 +101,7 @@ from app.services.repair_service import (
     RepairPlanTooLargeError,
     generate_and_save_repair_plan,
 )
+from app.services.result_repository import ResultClaimLost, publish_for_attempt
 from app.services.scan_result_service import ScanResultTooLargeError, save_scan_result
 from app.services.task_errors import (
     DOWNLOAD_TIMEOUT as CAT_DOWNLOAD_TIMEOUT,
@@ -110,6 +116,11 @@ from app.services.task_errors import (
 from app.services.task_errors import (
     TEMP_STORAGE_EXHAUSTED as CAT_TEMP_STORAGE,
 )
+from app.services.task_input_service import (
+    TaskInputError,
+    load_task_credentials,
+    restore_task_upload,
+)
 from app.services.task_manager import (
     STAGE_ANALYZING,
     STAGE_ASSESSING,
@@ -120,6 +131,7 @@ from app.services.task_manager import (
     STAGE_SCANNING,
     STATUS_PENDING,
     STATUS_RUNNING,
+    TaskRecord,
     claim_next_pending_async,
     fail_or_retry_async,
     find_completed_by_repo_sha_async,
@@ -150,7 +162,10 @@ _worker_id: str | None = None
 _cancel_events: dict[str, asyncio.Event] = {}
 _MAINTENANCE_INTERVAL_SECONDS = 300
 
-# Task-dir name prefixes VibeCheck is allowed to delete under settings.tmp_dir.
+@dataclass
+class _AttemptArtifacts:
+    archive: Path | None = None
+    extracted: Path | None = None
 
 
 class OwnershipLost(Exception):
@@ -247,11 +262,11 @@ def _stat_directory(path: Path) -> ExtractionResult:
     )
 
 
-def _cleanup_task_dir(task_id: str, path: str | Path | None) -> bool:
-    """Delete a task-scoped temp path only under settings.tmp_dir.
+def _cleanup_task_dir(task_id: str, path: str | Path | None, *, root: Path | None = None) -> bool:
+    """Delete a task-scoped temp path only under its configured root.
 
     Production policy:
-    - target must resolve strictly under settings.tmp_dir
+    - target must resolve strictly under the configured root
     - directory name must match a VibeCheck-created prefix
     - filesystem roots and system-temp trees are always rejected
     """
@@ -259,7 +274,7 @@ def _cleanup_task_dir(task_id: str, path: str | Path | None) -> bool:
         return True
     try:
         target = Path(path).resolve()
-        tmp_root = Path(settings.tmp_dir).resolve()
+        tmp_root = (root or Path(settings.tmp_dir)).resolve()
         if target == tmp_root or target.parent == target:
             logger.error("Refusing to clean unsafe temp path for task")
             metrics_mod.inc_counter("vibecheck_cleanup_failures_total")
@@ -297,7 +312,7 @@ async def cleanup_terminal_task_resources(task_id: str, *, is_upload: bool) -> b
     if not is_upload:
         return True
     return await asyncio.shield(
-        asyncio.to_thread(_cleanup_task_dir, task_id, upload_source_dir(task_id))
+        asyncio.to_thread(_cleanup_task_dir, task_id, upload_source_dir(task_id), root=upload_root())
     )
 
 
@@ -315,7 +330,8 @@ async def _heartbeat_loop(
         try:
             ok = await touch_heartbeat_async(task_id, claim_token)
             if not ok and claim_token is not None:
-                # Lost ownership — stop renewing; pipeline fencing will halt work.
+                if await is_cancel_requested_async(task_id):
+                    _get_cancel_event(task_id).set()
                 return
         except Exception:
             logger.warning("Heartbeat update failed for task %s", task_id)
@@ -350,576 +366,526 @@ async def _mark_running_owned(
         raise OwnershipLost("mark_running fenced")
 
 
-async def _download_and_extract(
-    task_id: str,
-    repo_url: str,
-    claim_token: str | None = None,
-) -> tuple[DownloadResult | None, str | None, ExtractionResult | None]:
-    download_result = None
-    extract_dest = None
-
-    await _mark_running_owned(task_id, STAGE_DOWNLOADING, 10, claim_token)
+async def _continue_task(task_id: str, claim_token: str | None) -> bool:
     if await _check_cancelled(task_id):
-        await mark_cancelled_async(task_id)
-        return None, None, None
+        await mark_cancelled_async(task_id, worker_id=claim_token)
+        return False
+    await _ensure_owned(task_id, claim_token)
+    return True
 
+
+async def _download_repo(task_id: str, repo_url: str, claim_token: str | None) -> DownloadResult | None:
     try:
-        download_result = await download_tarball(repo_url)
-    except GitHubDownloadError as e:
-        error_code, safe_msg, category = _map_download_error(e)
-        await fail_or_retry_async(
-            task_id, error_code, safe_msg,
-            failure_category=category, worker_id=claim_token,
-        )
-        return download_result, None, None
-    except OSError as e:
-        if getattr(e, "errno", None) == 28:  # ENOSPC
-            await fail_or_retry_async(
-                task_id,
-                TEMP_STORAGE_EXHAUSTED,
-                get_error_message(TEMP_STORAGE_EXHAUSTED),
-                failure_category=CAT_TEMP_STORAGE,
-                worker_id=claim_token,
-            )
+        # HTTP read timeouts reset on each chunk. Bound the complete stage too.
+        async with asyncio.timeout(settings.download_timeout):
+            return await download_tarball(repo_url)
+    except GitHubDownloadError as error:
+        code, message, category = _map_download_error(error)
+    except TimeoutError:
+        code, message, category = DOWNLOAD_TIMEOUT, get_error_message(DOWNLOAD_TIMEOUT), CAT_DOWNLOAD_TIMEOUT
+    except OSError as error:
+        if error.errno == 28:  # ENOSPC
+            code, category = TEMP_STORAGE_EXHAUSTED, CAT_TEMP_STORAGE
         else:
-            await fail_or_retry_async(
-                task_id, DOWNLOAD_FAILED, get_error_message(DOWNLOAD_FAILED),
-                failure_category=GITHUB_TEMPORARY_ERROR,
-                worker_id=claim_token,
-            )
-        return download_result, None, None
+            code, category = DOWNLOAD_FAILED, GITHUB_TEMPORARY_ERROR
+        message = get_error_message(code)
+    await fail_or_retry_async(
+        task_id, code, message, failure_category=category, worker_id=claim_token,
+    )
+    return None
 
-    if download_result and download_result.commit_sha:
-        try:
-            await _ensure_owned(task_id, claim_token)
-            await set_resolved_commit_sha_async(task_id, download_result.commit_sha)
-        except OwnershipLost:
-            cleanup_download(download_result.temp_file)
-            return None, None, None
-        except Exception:
-            logger.warning("Failed to persist commit SHA for task")
 
-    if await _check_cancelled(task_id):
-        if download_result is not None:
-            cleanup_download(download_result.temp_file)
-        await mark_cancelled_async(task_id)
-        return None, None, None
-
-    # Dedup after SHA resolution: reuse completed result for same commit.
+async def _reuse_completed_report(task_id: str, commit_sha: str | None, claim_token: str | None) -> bool:
+    if not commit_sha:
+        return False
     task = await get_task_async(task_id)
-    if (
-        task is not None
-        and task.allow_result_reuse
-        and download_result is not None
-        and download_result.commit_sha
-    ):
-        existing = await find_completed_by_repo_sha_async(
-            task.repo_url, download_result.commit_sha, task.scanner_version
-        )
-        if existing is not None and existing.id != task_id:
-            from app.services.task_manager import complete_as_reused_async
-            ok = await complete_as_reused_async(task_id, existing, worker_id=claim_token)
-            if ok:
-                cleanup_download(download_result.temp_file)
-                logger.info("Task deduplicated to completed result")
-                return None, None, None
-            # Fall through to full scan if copy failed.
+    if task is None or not task.allow_result_reuse:
+        return False
+    existing = await find_completed_by_repo_sha_async(task.repo_url, commit_sha, task.scanner_version)
+    if existing is None or existing.id == task_id:
+        return False
 
-    await _mark_running_owned(task_id, STAGE_EXTRACTING, 50, claim_token)
+    from app.services.task_manager import complete_as_reused_async
+
+    reused = await complete_as_reused_async(task_id, existing, worker_id=claim_token)
+    if reused:
+        logger.info("Task deduplicated to completed result")
+    return reused
+
+
+async def _extract_archive(tarball_bytes: bytes, dest: Path) -> ExtractionResult:
+    stop = threading.Event()
+    worker = asyncio.create_task(asyncio.to_thread(
+        safe_extract_to_temp, tarball_bytes, settings.tmp_dir, dest_dir=dest, cancel_event=stop,
+    ))
     try:
-        tarball_bytes = await asyncio.to_thread(
-            download_result.temp_file.read_bytes
-        )
-    except Exception as e:
-        logger.error(
-            "Failed to read downloaded archive for task %s: %s",
-            task_id, type(e).__name__,
-        )
+        return await asyncio.wait_for(asyncio.shield(worker), timeout=settings.extract_timeout)
+    except (TimeoutError, asyncio.CancelledError):
+        # Cancelling the await does not stop a thread. Drain cooperative
+        # extraction before the attempt removes its destination.
+        stop.set()
+        with suppress(Exception):
+            await asyncio.shield(worker)
+        raise
+
+
+async def _extract_download(
+    task_id: str, archive: Path, artifacts: _AttemptArtifacts, claim_token: str | None,
+) -> ExtractionResult | None:
+    try:
+        tarball_bytes = await asyncio.to_thread(archive.read_bytes)
+    except Exception as error:
+        logger.warning("Could not read downloaded archive for task %s: %s", task_id, type(error).__name__)
         await fail_or_retry_async(
-            task_id, DOWNLOAD_FAILED, get_error_message(DOWNLOAD_FAILED),
+            task_id,
+            DOWNLOAD_FAILED,
+            get_error_message(DOWNLOAD_FAILED),
             failure_category=GITHUB_TEMPORARY_ERROR,
             worker_id=claim_token,
         )
-        return download_result, None, None
+        return None
 
     try:
-        # Per-task reservation under settings.tmp_dir with VibeCheck naming.
-        dest_path = prepare_extract_dest(settings.tmp_dir)
-        import threading as _threading
-        cancel_ev = _threading.Event()
-        extract_dest = str(dest_path)
-
-        def _do_extract():
-            try:
-                return safe_extract_to_temp(
-                    tarball_bytes,
-                    settings.tmp_dir,
-                    dest_dir=dest_path,
-                    cancel_event=cancel_ev,
-                )
-            except TypeError:
-                # Mock/side_effect without kwargs — production path always
-                # accepts dest_dir/cancel_event.
-                return safe_extract_to_temp(tarball_bytes, settings.tmp_dir)
-
-        extract_result = await asyncio.wait_for(
-            asyncio.to_thread(_do_extract),
-            timeout=settings.extract_timeout,
-        )
-        extract_dest = extract_result.dest_dir
-        return download_result, extract_dest, extract_result
-    except OwnershipLost:
-        raise
+        artifacts.extracted = prepare_extract_dest(settings.tmp_dir)
+        result = await _extract_archive(tarball_bytes, artifacts.extracted)
+        artifacts.extracted = Path(result.dest_dir)
+        return result
     except TimeoutError:
-        logger.error("Extraction timed out for task %s", task_id)
+        code, message, category = EXTRACT_TIMEOUT, get_error_message(EXTRACT_TIMEOUT), "INTERNAL_TRANSIENT"
+    except ExtractionError as error:
+        code, message, category = _map_extraction_error(error)
+    except Exception as error:
+        logger.warning("Extraction failed for task %s: %s", task_id, type(error).__name__)
+        if isinstance(error, OSError) and error.errno == 28:  # ENOSPC
+            code, category = TEMP_STORAGE_EXHAUSTED, CAT_TEMP_STORAGE
+        else:
+            code, category = INTERNAL_ERROR, "INTERNAL_TRANSIENT"
+        message = get_error_message(code)
+    await fail_or_retry_async(
+        task_id, code, message, failure_category=category, worker_id=claim_token,
+    )
+    return None
+
+
+async def _download_and_extract(
+    task_id: str, repo_url: str, artifacts: _AttemptArtifacts, claim_token: str | None,
+) -> ExtractionResult | None:
+    await _mark_running_owned(task_id, STAGE_DOWNLOADING, 10, claim_token)
+    if not await _continue_task(task_id, claim_token):
+        return None
+    download = await _download_repo(task_id, repo_url, claim_token)
+    if download is None:
+        return None
+    artifacts.archive = download.temp_file
+
+    if download.commit_sha:
+        await _ensure_owned(task_id, claim_token)
         try:
-            cancel_ev.set()
+            await set_resolved_commit_sha_async(task_id, download.commit_sha, worker_id=claim_token)
         except Exception:
-            pass
-        await asyncio.sleep(0.2)
+            logger.warning("Failed to persist commit SHA for task")
+    if not await _continue_task(task_id, claim_token):
+        return None
+    if await _reuse_completed_report(task_id, download.commit_sha, claim_token):
+        return None
+
+    await _mark_running_owned(task_id, STAGE_EXTRACTING, 50, claim_token)
+    return await _extract_download(task_id, download.temp_file, artifacts, claim_token)
+
+
+async def _assess_task(task_id: str, claim_token: str | None) -> bool:
+    await _mark_running_owned(task_id, STAGE_ASSESSING, 90, claim_token)
+    assess_started = time.monotonic()
+    try:
+        await _ensure_owned(task_id, claim_token)
+        await asyncio.wait_for(
+            asyncio.to_thread(publish_for_attempt, task_id, claim_token, run_assessment),
+            timeout=settings.assess_timeout,
+        )
+        metrics_mod.observe(
+            "vibecheck_stage_duration_seconds",
+            time.monotonic() - assess_started,
+            {"stage": "assessing"},
+        )
+    except (OwnershipLost, ResultClaimLost):
+        raise OwnershipLost("result attempt fenced") from None
+    except TimeoutError:
         await fail_or_retry_async(
-            task_id, EXTRACT_TIMEOUT, get_error_message(EXTRACT_TIMEOUT),
+            task_id, ASSESSMENT_TIMEOUT,
+            get_error_message(ASSESSMENT_TIMEOUT),
             failure_category="INTERNAL_TRANSIENT",
             worker_id=claim_token,
         )
-        return download_result, None, None
-    except ExtractionError as e:
-        error_code, safe_msg, category = _map_extraction_error(e)
-        await fail_or_retry_async(
-            task_id, error_code, safe_msg,
-            failure_category=category, worker_id=claim_token,
+        return False
+    except AssessmentResultTooLargeError as e:
+        logger.error(
+            "Assessment result too large for task %s: %s",
+            task_id, type(e).__name__,
         )
-        return download_result, None, None
-    except OSError as e:
-        if getattr(e, "errno", None) == 28:
-            await fail_or_retry_async(
-                task_id, TEMP_STORAGE_EXHAUSTED,
-                get_error_message(TEMP_STORAGE_EXHAUSTED),
-                failure_category=CAT_TEMP_STORAGE,
-                worker_id=claim_token,
-            )
-        else:
-            await fail_or_retry_async(
-                task_id, INTERNAL_ERROR, get_error_message(INTERNAL_ERROR),
-                worker_id=claim_token,
-            )
-        return download_result, None, None
+        await fail_or_retry_async(
+            task_id, ASSESSMENT_RESULT_TOO_LARGE,
+            get_error_message(ASSESSMENT_RESULT_TOO_LARGE),
+            failure_category="INTERNAL_PERMANENT",
+            worker_id=claim_token,
+        )
+        return False
+    except AssessmentInternalError as e:
+        logger.error(
+            "Assessment internal error for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, ASSESSMENT_INTERNAL_ERROR,
+            get_error_message(ASSESSMENT_INTERNAL_ERROR),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
+    except AssessmentPersistError as e:
+        logger.error(
+            "Assessment persistence failed for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, ASSESSMENT_PERSIST_FAILED,
+            get_error_message(ASSESSMENT_PERSIST_FAILED),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
     except Exception as e:
         logger.error(
-            "Extraction failed for task %s: %s", task_id, type(e).__name__
+            "Assessment failed for task %s: %s",
+            task_id, type(e).__name__,
         )
         await fail_or_retry_async(
-            task_id, INTERNAL_ERROR, get_error_message(INTERNAL_ERROR),
+            task_id, ASSESSMENT_INTERNAL_ERROR,
+            get_error_message(ASSESSMENT_INTERNAL_ERROR),
             failure_category="INTERNAL_TRANSIENT",
             worker_id=claim_token,
         )
-        return download_result, None, None
+        return False
+    return True
+
+
+async def _repair_task(task_id: str, claim_token: str | None) -> bool:
+    await _mark_running_owned(task_id, STAGE_REPAIRING, 95, claim_token)
+    try:
+        await _ensure_owned(task_id, claim_token)
+        await asyncio.wait_for(
+            asyncio.to_thread(publish_for_attempt, task_id, claim_token, generate_and_save_repair_plan),
+            timeout=settings.repair_plan_timeout,
+        )
+    except (OwnershipLost, ResultClaimLost):
+        raise OwnershipLost("result attempt fenced") from None
+    except TimeoutError:
+        await fail_or_retry_async(
+            task_id, REPAIR_PLAN_TIMEOUT,
+            get_error_message(REPAIR_PLAN_TIMEOUT),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
+    except RepairPlanTooLargeError as e:
+        logger.error(
+            "Repair plan too large for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, REPAIR_PLAN_TOO_LARGE,
+            get_error_message(REPAIR_PLAN_TOO_LARGE),
+            failure_category="INTERNAL_PERMANENT",
+            worker_id=claim_token,
+        )
+        return False
+    except RepairPlanInternalError as e:
+        logger.error(
+            "Repair plan internal error for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, REPAIR_PLAN_INTERNAL_ERROR,
+            get_error_message(REPAIR_PLAN_INTERNAL_ERROR),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
+    except RepairPlanPersistError as e:
+        logger.error(
+            "Repair plan persistence failed for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, REPAIR_PLAN_PERSIST_FAILED,
+            get_error_message(REPAIR_PLAN_PERSIST_FAILED),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
+    except Exception as e:
+        logger.error(
+            "Repair plan failed for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, REPAIR_PLAN_INTERNAL_ERROR,
+            get_error_message(REPAIR_PLAN_INTERNAL_ERROR),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
+    return True
+
+
+async def _prepare_source(
+    task: TaskRecord, artifacts: _AttemptArtifacts, claim_token: str | None,
+) -> ExtractionResult | None:
+    if not task.repo_url.startswith(LOCAL_UPLOAD_PREFIX):
+        return await _download_and_extract(task.id, task.repo_url, artifacts, claim_token)
+
+    await _mark_running_owned(task.id, STAGE_EXTRACTING, 50, claim_token)
+    if settings.task_handoff_key is not None:
+        try:
+            artifacts.extracted = prepare_extract_dest(settings.tmp_dir)
+            async with asyncio.timeout(settings.extract_timeout):
+                if await restore_task_upload(task.id, artifacts.extracted):
+                    return await asyncio.to_thread(_stat_directory, artifacts.extracted)
+        except (OSError, SQLAlchemyError, TaskInputError, TimeoutError) as error:
+            logger.warning("Could not restore upload for task %s: %s", task.id, type(error).__name__)
+            code = EXTRACT_TIMEOUT if isinstance(error, TimeoutError) else TASK_HANDOFF_UNAVAILABLE
+            await fail_or_retry_async(
+                task.id, code, get_error_message(code),
+                failure_category="INTERNAL_TRANSIENT", worker_id=claim_token,
+            )
+            return None
+
+    source = upload_source_dir(task.id)
+    if not source.is_dir():
+        logger.warning("Upload source directory missing for task %s", task.id)
+        await fail_or_retry_async(
+            task.id, UPLOAD_INPUT_EXPIRED, get_error_message(UPLOAD_INPUT_EXPIRED),
+            worker_id=claim_token,
+        )
+        return None
+    return await asyncio.to_thread(_stat_directory, source)
+
+
+async def _scan_and_save(task_id: str, source_path: Path, claim_token: str | None) -> bool:
+    # --- Stage 3: Scan ---
+    await _mark_running_owned(task_id, STAGE_SCANNING, 80, claim_token)
+    scan_started = time.monotonic()
+    try:
+        scan_result = await asyncio.wait_for(
+            asyncio.to_thread(scan_directory, source_path),
+            timeout=settings.scan_timeout,
+        )
+        metrics_mod.observe(
+            "vibecheck_stage_duration_seconds",
+            time.monotonic() - scan_started,
+            {"stage": "scanning"},
+        )
+    except TimeoutError:
+        logger.error("Scan timed out for task %s", task_id)
+        await fail_or_retry_async(
+            task_id, SCAN_TIMEOUT, get_error_message(SCAN_TIMEOUT),
+            failure_category="SCAN_TIMEOUT",
+            worker_id=claim_token,
+        )
+        return False
+    except Exception as e:
+        logger.error(
+            "Scan failed for task %s: %s", task_id, type(e).__name__
+        )
+        await fail_or_retry_async(
+            task_id, SCAN_INTERNAL_ERROR,
+            get_error_message(SCAN_INTERNAL_ERROR),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
+
+    if not await _continue_task(task_id, claim_token):
+        return False
+
+    # --- Stage 4: Persist scan result ---
+    try:
+        await asyncio.to_thread(
+            publish_for_attempt, task_id, claim_token, save_scan_result, scan_result,
+        )
+    except (OwnershipLost, ResultClaimLost):
+        return False
+    except ScanResultTooLargeError as e:
+        logger.error(
+            "Scan result too large for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, SCAN_RESULT_TOO_LARGE,
+            get_error_message(SCAN_RESULT_TOO_LARGE),
+            failure_category="INTERNAL_PERMANENT",
+            worker_id=claim_token,
+        )
+        return False
+    except Exception as e:
+        logger.error(
+            "Scan result persistence failed for task %s: %s",
+            task_id, type(e).__name__,
+        )
+        await fail_or_retry_async(
+            task_id, SCAN_RESULT_PERSIST_FAILED,
+            get_error_message(SCAN_RESULT_PERSIST_FAILED),
+            failure_category="INTERNAL_TRANSIENT",
+            worker_id=claim_token,
+        )
+        return False
+    return True
+
+
+async def _check_quality(task: TaskRecord, source_path: Path, claim_token: str | None) -> None:
+    task_id = task.id
+    # --- Stage 4b: Quality checks (default-on, non-scoring) ---
+    await _mark_running_owned(task_id, STAGE_QUALITY_CHECKS, 85, claim_token)
+    quality_started = time.monotonic()
+    try:
+        async with asyncio.timeout(settings.quality_check_timeout + 5):
+            await run_quality_checks(
+                task_id,
+                source_path,
+                cancel_check=_get_cancel_event(task_id).is_set,
+                scanner_version=task.scanner_version,
+                llm_user_config=await load_task_credentials(task_id),
+                claim_token=claim_token,
+            )
+        metrics_mod.observe(
+            "vibecheck_stage_duration_seconds",
+            time.monotonic() - quality_started,
+            {"stage": STAGE_QUALITY_CHECKS},
+        )
+    except Exception as e:
+        # Quality findings never fail the task: a missing/partial report is
+        # exposed explicitly through the quality-report API 409 state.
+        logger.warning(
+            "Quality checks failed for task %s: %s",
+            task_id, type(e).__name__,
+        )
+
+
+async def _analyze_llm(task_id: str, claim_token: str | None) -> None:
+    # --- Stage 7: LLM analysis (NON-BLOCKING) ---
+    await _mark_running_owned(task_id, STAGE_ANALYZING, 97, claim_token)
+    try:
+        async with asyncio.timeout(settings.llm_analysis_timeout):
+            user_llm_config = await load_task_credentials(task_id)
+            await asyncio.to_thread(
+                publish_for_attempt,
+                task_id,
+                claim_token,
+                generate_and_save_llm_analysis,
+                user_llm_config,
+            )
+    except TimeoutError:
+        logger.warning(
+            "LLM analysis timed out for task %s (non-blocking)", task_id
+        )
+    except Exception as e:
+        logger.warning(
+            "LLM analysis stage failed for task %s: %s (non-blocking)",
+            task_id, type(e).__name__,
+        )
+
+
+def _discard_attempt_files(task_id: str, artifacts: _AttemptArtifacts) -> bool:
+    cleaned = True
+    if artifacts.archive is not None:
+        try:
+            cleanup_download(artifacts.archive)
+        except Exception:
+            logger.warning("Failed to clean up download file for task %s", task_id)
+            metrics_mod.inc_counter("vibecheck_cleanup_failures_total")
+            cleaned = False
+    if artifacts.extracted is not None and not _cleanup_task_dir(task_id, artifacts.extracted):
+        cleaned = False
+    return cleaned
+
+
+async def _finish_attempt(
+    task_id: str, claim_token: str | None, artifacts: _AttemptArtifacts,
+) -> None:
+    try:
+        latest = await get_task_async(task_id)
+        if latest is not None:
+            terminal = latest.is_terminal
+            if latest.status == STATUS_RUNNING and latest.worker_id == claim_token and latest.is_cancel_requested:
+                terminal = await mark_cancelled_async(task_id, worker_id=claim_token)
+            if terminal:
+                await cleanup_terminal_task_resources(
+                    task_id, is_upload=latest.repo_url.startswith(LOCAL_UPLOAD_PREFIX),
+                )
+    except Exception as error:
+        logger.warning("Could not confirm terminal task cleanup: %s", type(error).__name__)
+    finally:
+        _cancel_events.pop(task_id, None)
+        if artifacts.archive is not None or artifacts.extracted is not None:
+            cleanup = asyncio.to_thread(_discard_attempt_files, task_id, artifacts)
+            if not await asyncio.shield(cleanup):
+                logger.warning("Temporary files may remain for task %s", task_id)
 
 
 async def _process_task(task_id: str, claim_token: str | None = None) -> None:
-    """Process a single claimed task through the pipeline.
-
-    ``claim_token`` is the fencing token written by claim_next_pending_async().
-    When omitted (legacy tests), ownership is inferred from the DB row.
-    """
-    download_result: DownloadResult | None = None
-    extract_dest: str | None = None
-    extract_result = None
-    cleanup_failed = False
-    is_upload = False
+    """Execute one attempt and release its resources on every exit."""
+    artifacts = _AttemptArtifacts()
     started = time.monotonic()
-
     try:
         task = await get_task_async(task_id)
-        if task is None:
-            logger.error("Task %s not found", task_id)
+        if task is None or task.status not in (STATUS_RUNNING, STATUS_PENDING):
             return
-        is_upload = task.repo_url.startswith(LOCAL_UPLOAD_PREFIX)
         if claim_token is None:
             claim_token = task.worker_id
-        if task.status not in (STATUS_RUNNING, STATUS_PENDING):
-            # Recovered/cancelled/completed elsewhere — do not re-run.
-            return
-        if claim_token is not None and task.worker_id not in (None, claim_token):
-            # Stale worker after recovery/re-claim.
-            return
-        if await _check_cancelled(task_id):
-            await mark_cancelled_async(task_id)
+        if not await _continue_task(task_id, claim_token):
             return
 
-        if is_upload:
-            await _mark_running_owned(task_id, STAGE_EXTRACTING, 50, claim_token)
-            data_dir = upload_source_dir(task_id)
-            if not data_dir.is_dir():
-                logger.error(
-                    "Upload source directory missing for task %s", task_id
-                )
-                await fail_or_retry_async(
-                    task_id, INTERNAL_ERROR, get_error_message(INTERNAL_ERROR),
-                    worker_id=claim_token,
-                )
-                return
-            extract_dest = str(data_dir)
-            extract_result = await asyncio.to_thread(_stat_directory, data_dir)
-        else:
-            download_result, extract_dest, extract_result = (
-                await _download_and_extract(task_id, task.repo_url, claim_token)
-            )
-            if extract_result is None or extract_dest is None:
-                # Failed, cancelled, deduplicated, or fenced — stop pipeline.
-                return
-
-        if await _check_cancelled(task_id):
-            await mark_cancelled_async(task_id)
+        extraction = await _prepare_source(task, artifacts, claim_token)
+        if extraction is None or not await _continue_task(task_id, claim_token):
             return
-        await _ensure_owned(task_id, claim_token)
-
-        # --- Stage 3: Scan ---
-        await _mark_running_owned(task_id, STAGE_SCANNING, 80, claim_token)
-        scan_started = time.monotonic()
-        try:
-            scan_result = await asyncio.wait_for(
-                asyncio.to_thread(scan_directory, Path(extract_dest)),
-                timeout=settings.scan_timeout,
-            )
-            metrics_mod.observe(
-                "vibecheck_stage_duration_seconds",
-                time.monotonic() - scan_started,
-                {"stage": "scanning"},
-            )
-        except TimeoutError:
-            logger.error("Scan timed out for task %s", task_id)
-            await fail_or_retry_async(
-                task_id, SCAN_TIMEOUT, get_error_message(SCAN_TIMEOUT),
-                failure_category="SCAN_TIMEOUT",
-                worker_id=claim_token,
-            )
-            return
-        except Exception as e:
-            logger.error(
-                "Scan failed for task %s: %s", task_id, type(e).__name__
-            )
-            await fail_or_retry_async(
-                task_id, SCAN_INTERNAL_ERROR,
-                get_error_message(SCAN_INTERNAL_ERROR),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
+        source_path = Path(extraction.dest_dir)
+        if not await _scan_and_save(task_id, source_path, claim_token):
             return
 
-        if await _check_cancelled(task_id):
-            await mark_cancelled_async(task_id)
+        if not await _continue_task(task_id, claim_token):
             return
-        await _ensure_owned(task_id, claim_token)
+        await _check_quality(task, source_path, claim_token)
 
-        # --- Stage 4: Persist scan result ---
-        try:
-            await _ensure_owned(task_id, claim_token)
-            await asyncio.to_thread(save_scan_result, task_id, scan_result)
-        except OwnershipLost:
+        if not await _continue_task(task_id, claim_token) or not await _assess_task(task_id, claim_token):
             return
-        except ScanResultTooLargeError as e:
-            logger.error(
-                "Scan result too large for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, SCAN_RESULT_TOO_LARGE,
-                get_error_message(SCAN_RESULT_TOO_LARGE),
-                failure_category="INTERNAL_PERMANENT",
-                worker_id=claim_token,
-            )
+        if not await _continue_task(task_id, claim_token) or not await _repair_task(task_id, claim_token):
             return
-        except Exception as e:
-            logger.error(
-                "Scan result persistence failed for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, SCAN_RESULT_PERSIST_FAILED,
-                get_error_message(SCAN_RESULT_PERSIST_FAILED),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
+        if not await _continue_task(task_id, claim_token):
             return
+        await _analyze_llm(task_id, claim_token)
 
-        if await _check_cancelled(task_id):
-            await mark_cancelled_async(task_id)
+        if not await _continue_task(task_id, claim_token):
             return
-        await _ensure_owned(task_id, claim_token)
-
-        # --- Stage 4b: Quality checks (default-on, non-scoring) ---
-        await _mark_running_owned(task_id, STAGE_QUALITY_CHECKS, 85, claim_token)
-        quality_started = time.monotonic()
-        try:
-            await asyncio.wait_for(
-                run_quality_checks(
-                    task_id,
-                    Path(extract_dest),
-                    cancel_check=lambda: _get_cancel_event(task_id).is_set(),
-                    scanner_version=task.scanner_version,
-                    llm_user_config=get_user_config(task_id),
-                    claim_token=claim_token,
-                ),
-                timeout=settings.quality_check_timeout + 5,
-            )
-            metrics_mod.observe(
-                "vibecheck_stage_duration_seconds",
-                time.monotonic() - quality_started,
-                {"stage": STAGE_QUALITY_CHECKS},
-            )
-        except Exception as e:
-            # Quality findings never fail the task: a missing/partial report is
-            # exposed explicitly through the quality-report API 409 state.
-            logger.warning(
-                "Quality checks failed for task %s: %s",
-                task_id, type(e).__name__,
-            )
-        if await _check_cancelled(task_id):
-            await mark_cancelled_async(task_id)
-            return
-        await _ensure_owned(task_id, claim_token)
-
-        # --- Stage 5: Assess ---
-        await _mark_running_owned(task_id, STAGE_ASSESSING, 90, claim_token)
-        assess_started = time.monotonic()
-        try:
-            await _ensure_owned(task_id, claim_token)
-            await asyncio.wait_for(
-                asyncio.to_thread(run_assessment, task_id),
-                timeout=settings.assess_timeout,
-            )
-            metrics_mod.observe(
-                "vibecheck_stage_duration_seconds",
-                time.monotonic() - assess_started,
-                {"stage": "assessing"},
-            )
-        except OwnershipLost:
-            return
-        except TimeoutError:
-            await fail_or_retry_async(
-                task_id, ASSESSMENT_TIMEOUT,
-                get_error_message(ASSESSMENT_TIMEOUT),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
-            return
-        except AssessmentResultTooLargeError as e:
-            logger.error(
-                "Assessment result too large for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, ASSESSMENT_RESULT_TOO_LARGE,
-                get_error_message(ASSESSMENT_RESULT_TOO_LARGE),
-                failure_category="INTERNAL_PERMANENT",
-                worker_id=claim_token,
-            )
-            return
-        except AssessmentInternalError as e:
-            logger.error(
-                "Assessment internal error for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, ASSESSMENT_INTERNAL_ERROR,
-                get_error_message(ASSESSMENT_INTERNAL_ERROR),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
-            return
-        except AssessmentPersistError as e:
-            logger.error(
-                "Assessment persistence failed for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, ASSESSMENT_PERSIST_FAILED,
-                get_error_message(ASSESSMENT_PERSIST_FAILED),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
-            return
-        except Exception as e:
-            logger.error(
-                "Assessment failed for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, ASSESSMENT_INTERNAL_ERROR,
-                get_error_message(ASSESSMENT_INTERNAL_ERROR),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
-            return
-
-        if await _check_cancelled(task_id):
-            await mark_cancelled_async(task_id)
-            return
-        await _ensure_owned(task_id, claim_token)
-
-        # --- Stage 6: Repair plan ---
-        await _mark_running_owned(task_id, STAGE_REPAIRING, 95, claim_token)
-        try:
-            await _ensure_owned(task_id, claim_token)
-            await asyncio.wait_for(
-                asyncio.to_thread(generate_and_save_repair_plan, task_id),
-                timeout=settings.repair_plan_timeout,
-            )
-        except OwnershipLost:
-            return
-        except TimeoutError:
-            await fail_or_retry_async(
-                task_id, REPAIR_PLAN_TIMEOUT,
-                get_error_message(REPAIR_PLAN_TIMEOUT),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
-            return
-        except RepairPlanTooLargeError as e:
-            logger.error(
-                "Repair plan too large for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, REPAIR_PLAN_TOO_LARGE,
-                get_error_message(REPAIR_PLAN_TOO_LARGE),
-                failure_category="INTERNAL_PERMANENT",
-                worker_id=claim_token,
-            )
-            return
-        except RepairPlanInternalError as e:
-            logger.error(
-                "Repair plan internal error for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, REPAIR_PLAN_INTERNAL_ERROR,
-                get_error_message(REPAIR_PLAN_INTERNAL_ERROR),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
-            return
-        except RepairPlanPersistError as e:
-            logger.error(
-                "Repair plan persistence failed for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, REPAIR_PLAN_PERSIST_FAILED,
-                get_error_message(REPAIR_PLAN_PERSIST_FAILED),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
-            return
-        except Exception as e:
-            logger.error(
-                "Repair plan failed for task %s: %s",
-                task_id, type(e).__name__,
-            )
-            await fail_or_retry_async(
-                task_id, REPAIR_PLAN_INTERNAL_ERROR,
-                get_error_message(REPAIR_PLAN_INTERNAL_ERROR),
-                failure_category="INTERNAL_TRANSIENT",
-                worker_id=claim_token,
-            )
-            return
-
-        if await _check_cancelled(task_id):
-            await mark_cancelled_async(task_id)
-            return
-        await _ensure_owned(task_id, claim_token)
-
-        # --- Stage 7: LLM analysis (NON-BLOCKING) ---
-        await _mark_running_owned(task_id, STAGE_ANALYZING, 97, claim_token)
-        user_llm_config = get_user_config(task_id)
-        try:
-            await asyncio.wait_for(
-                asyncio.to_thread(
-                    generate_and_save_llm_analysis,
-                    task_id,
-                    user_llm_config,
-                ),
-                timeout=settings.llm_analysis_timeout,
-            )
-        except TimeoutError:
-            logger.warning(
-                "LLM analysis timed out for task %s (non-blocking)", task_id
-            )
-        except Exception as e:
-            logger.warning(
-                "LLM analysis stage failed for task %s: %s (non-blocking)",
-                task_id, type(e).__name__,
-            )
-        if await _check_cancelled(task_id):
-            await mark_cancelled_async(task_id)
-            return
-        await _ensure_owned(task_id, claim_token)
-
-        # --- Stage 8: Complete ---
+        default_root = "本地上传" if task.repo_url.startswith(LOCAL_UPLOAD_PREFIX) else "unknown"
         completed = await mark_completed_async(
             task_id,
-            file_count=extract_result.file_count if extract_result else 0,
-            total_size=extract_result.total_size if extract_result else 0,
-            top_level_dir=(
-                (extract_result.top_level_dir if extract_result else None)
-                or ("本地上传" if is_upload else "unknown")
-            ),
+            file_count=extraction.file_count,
+            total_size=extraction.total_size,
+            top_level_dir=extraction.top_level_dir or default_root,
             worker_id=claim_token,
         )
         if completed:
-            metrics_mod.observe(
-                "vibecheck_task_duration_seconds", time.monotonic() - started
-            )
-
+            metrics_mod.observe("vibecheck_task_duration_seconds", time.monotonic() - started)
     except OwnershipLost:
         logger.info("Worker lost ownership for task %s; stopping", task_id)
-    except Exception as e:
-        logger.error("Unexpected error in task %s: %s", task_id, type(e).__name__)
+    except Exception as error:
+        logger.error("Unexpected error in task %s: %s", task_id, type(error).__name__)
         await fail_or_retry_async(
             task_id, INTERNAL_ERROR, get_error_message(INTERNAL_ERROR),
             failure_category="INTERNAL_TRANSIENT",
             worker_id=claim_token,
         )
     finally:
-        consume_extract()
-        _cancel_events.pop(task_id, None)
-
-        if download_result is not None:
-            try:
-                cleanup_download(download_result.temp_file)
-            except Exception:
-                logger.error("Failed to clean up download file for task %s", task_id)
-                cleanup_failed = True
-                metrics_mod.inc_counter("vibecheck_cleanup_failures_total")
-
-        if extract_dest is not None and not is_upload:
-            # Recursive temp cleanup can outlast any request budget, so it must
-            # not run on the event loop. The shield keeps a shutdown cancel from
-            # abandoning the delete — the worker thread finishes it either way.
-            cleanup = asyncio.shield(
-                asyncio.to_thread(_cleanup_task_dir, task_id, extract_dest)
-            )
-            try:
-                cleaned = await cleanup
-            except asyncio.CancelledError:
-                cleaned = False
-            if not cleaned:
-                cleanup_failed = True
-
-        try:
-            latest_task = await get_task_async(task_id)
-            if latest_task is not None and latest_task.is_terminal:
-                if not await cleanup_terminal_task_resources(task_id, is_upload=is_upload):
-                    cleanup_failed = True
-        except Exception as error:
-            cleanup_failed = True
-            logger.warning("Could not confirm task cleanup: %s", type(error).__name__)
-
-        if cleanup_failed:
-            logger.warning(
-                "Cleanup failed for task %s —temp files may remain", task_id
-            )
+        await _finish_attempt(task_id, claim_token, artifacts)
 
 
 async def _run_claimed_task(task_id: str, claim_token: str | None = None) -> None:
@@ -980,16 +946,17 @@ async def _dispatcher_loop() -> None:
 
             claimed = None
             claim_token = None
-            if await has_claimable_pending_async():
-                try:
+            try:
+                if await has_claimable_pending_async():
                     # Unique claim token per claim — never reuse process id.
                     claim_token = make_worker_id("claim")
                     claimed = await claim_next_pending_async(claim_token)
                     if claimed is None:
                         claim_token = None
-                except Exception as e:
-                    logger.error("Claim failed: %s", type(e).__name__)
-                    claim_token = None
+            except Exception as e:
+                logger.warning("Queue probe or claim failed: %s", type(e).__name__)
+                await asyncio.sleep(max(0.5, poll))
+                continue
 
             if claimed is None:
                 await asyncio.sleep(poll)
@@ -1053,6 +1020,8 @@ async def _safe_fail(task_id: str, claim_token: str | None) -> None:
 async def start_dispatcher() -> None:
     """Start the bounded-concurrency dispatcher (idempotent)."""
     global _dispatcher_task, _stopping
+    if settings.task_service_role == "api":
+        raise RuntimeError("the API service cannot run the task dispatcher")
     if _dispatcher_task is not None and not _dispatcher_task.done():
         return
     _stopping = False
@@ -1092,6 +1061,8 @@ async def trigger_queue_processing() -> None:
     - otherwise: start the long-lived bounded-concurrency dispatcher.
     """
     global _is_processing
+    if settings.task_service_role == "api":
+        return
     if settings.app_env == "test":
         _is_processing = True
         try:

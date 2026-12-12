@@ -1,11 +1,42 @@
 # Task Execution Model
 
-VibeCheck uses **PostgreSQL-backed durable bounded task execution** with
-**multi-worker-safe database claiming**. It is **not** a Celery/distributed
-broker queue.
+VibeCheck uses a bounded PostgreSQL task queue. PostgreSQL transactions and
+`SELECT ... FOR UPDATE SKIP LOCKED` coordinate work across worker processes.
 
-**Claim correctness boundary:** PostgreSQL transaction + `SELECT ... FOR UPDATE
-SKIP LOCKED` (SQLite `BEGIN IMMEDIATE` was the pre-upgrade boundary).
+## Service boundaries
+
+| Service | Responsibilities |
+| --- | --- |
+| API (`app.main:app`, role `api`) | Validate submissions, atomically admit tasks, request cancellation, serve persisted status and reports |
+| Worker (`app.worker:app`, role `worker`) | Claim jobs, renew leases, scan sources, publish reports, recover expired leases, clean temporary resources |
+| PostgreSQL | Durable task state, leases, concurrency limit, encrypted task inputs, results |
+
+Production Compose runs the services separately. Both Python services verify
+the migrated schema at startup. Each service has private scratch space and
+uses PostgreSQL to exchange task inputs. The `combined` role can run the API
+and worker in one process for local development.
+
+The worker exposes internal `/health`, `/ready` and `/metrics`. A database
+connection failure during a queue poll is retried. Once the connection is
+back, the worker can claim tasks and recover expired leases again. Pending
+uploads and completed reports survive service recreation as long as the
+PostgreSQL volume and task input key are retained.
+
+## Task input handoff
+
+- The API validates uploaded archives and folder paths before admission.
+- Validated entries are encrypted in bounded blocks with AES-256-GCM. Each
+  block binds the task ID, purpose and sequence position. The Worker verifies
+  the ordered stream and its end marker before scanning.
+- The input rows and task commit in one transaction. The deferred foreign key
+  lets uploads stream before taking the queue admission lock. A rejected
+  admission rolls back its input rows.
+- A retry builds a fresh scratch directory from the same stored input.
+  Completion, failure, cancellation and exhausted leases delete the encrypted
+  inputs in the transaction that changes the task status.
+- Claiming checks the expected handoff key. A worker with a different key
+  reports `key_mismatch` in readiness and leaves those tasks queued with their
+  retry budget intact.
 
 ## Status machine
 
@@ -29,25 +60,23 @@ completed/failed/cancelled/dead → ∅
 ## Schema authority
 
 - **Alembic** owns the PostgreSQL schema (`alembic upgrade head`)
-- `create_all` is only for isolated tests / local smoke, never `production`
-- Runtime default is `postgresql+asyncpg://...`; SQLite is not a production
-  database in this architecture
+- `create_all` is reserved for isolated tests and combined local development
+- The production database uses `postgresql+asyncpg://...`
 
 ## Atomic claim (PostgreSQL)
 
 `claim_next_pending_async(worker_id)`:
 
-1. Open an `AsyncSession` transaction
-2. `SELECT` one claimable task — `status = pending`, `cancelled_at IS NULL`,
+1. Open an `AsyncSession` transaction and lock the shared running budget
+2. Count running tasks and return when the shared `MAX_RUNNING_TASKS` limit is reached
+3. `SELECT` one claimable task with `status = pending`, `cancelled_at IS NULL`, and
    `next_attempt_at` due — `ORDER BY next_attempt_at NULLS FIRST, created_at`
    with `FOR UPDATE SKIP LOCKED LIMIT 1`
-3. Guarded `UPDATE` to `running` with `worker_id`, `lease_expires_at`,
+4. Guarded `UPDATE` to `running` with `worker_id`, `lease_expires_at`,
    `last_heartbeat_at`, `attempt_count + 1`, `next_attempt_at = NULL`
-4. Return the task only if `rowcount == 1`
+5. Clear any report snapshots from the previous attempt and commit the claim
 
-Two concurrent dispatchers cannot claim the same task. `SKIP LOCKED` is applied
-only when the dialect is PostgreSQL, so tests on other backends still claim
-with plain `FOR UPDATE`.
+PostgreSQL enforces both unique claims and the shared limit across dispatcher processes.
 
 ## Lease, heartbeat, recovery
 
@@ -56,8 +85,9 @@ with plain `FOR UPDATE`.
   `RETRY_MAX_SECONDS`, `MAX_RUNNING_TASKS`
 - Times stored as `TIMESTAMPTZ` (timezone-aware UTC in Python)
 - Workers `await touch_heartbeat_async()` to extend `lease_expires_at`; the
-  update only matches rows still `running`, `cancelled_at IS NULL` and owned by
-  that `worker_id`, so a fenced-out worker cannot keep a task alive
+  update requires a running task, an unexpired lease and the current `worker_id`
+- A report can be published only while the same attempt holds the task lock
+  and has a valid lease. The result and its timestamps commit together.
 - Startup and the runtime reaper call `recover_expired_tasks_async()` (never
   force-fails pending tasks):
   - lease not expired → leave `running`
@@ -88,7 +118,8 @@ completion (`mark_completed`):
 - Running match at submit: API returns the **existing** `task_id` (coalescing)
 - Local uploads and submissions with a complete user LLM configuration
   get fresh results. The database records the cache policy with
-  `allow_result_reuse`; the model settings live in process memory.
+  `allow_result_reuse`. The worker reads the task-specific model settings
+  from encrypted inputs when supplied.
 - `scanner_version` change invalidates reuse
 
 ## Task ownership (X-Submitter-Key)
@@ -156,10 +187,11 @@ worker releases the source after the task reaches a terminal state.
 
 ## BYOK (user LLM keys)
 
-- Credentials live **only in process memory** (`llm_user_config`)
-- Never written to the database, logs, traces, or metric labels
-- Cleared on task finish/fail/cancel and on process shutdown
-- Missing key after restart → LLM stage degrades to templates (`source=fallback`)
+- The database stores only authenticated ciphertext in encrypted handoff mode.
+  Local development can use `llm_user_config` in process memory.
+- Task credentials expire after four hours and are deleted at terminal status.
+- Opened credentials are processed in service memory. Logs and metric labels
+  exclude them.
 
 ## Report retention
 
@@ -207,23 +239,15 @@ GitHub more than needed for SHA resolution when a completed twin exists.
   `rowcount`.
 - **Runtime reaper**: dispatcher periodically calls
   `recover_expired_tasks_async()` (`LEASE_REAPER_SECONDS`, must be ≤ lease).
-- **Cleanup boundary**: only VibeCheck-named dirs under `settings.tmp_dir`.
+- **Cleanup boundary**: task-owned encrypted rows and VibeCheck-named scratch
+  directories.
 - **Streaming download**: GitHub tarball uses `httpx.AsyncClient.stream()`.
 
-## Why not Celery?
+## Deployment scope
 
-Broker + worker fleet + complex routing is unnecessary for V1. PostgreSQL
-`SKIP LOCKED` + lease + heartbeat + bounded retry gives reliable task execution
-with one less moving part.
-
-## Honest capability statement
-
-- **PostgreSQL-backed durable bounded task execution**, single-instance
-  bounded concurrency
+- Independently deployed API and workers with a shared database and
+  concurrency budget
 - **Multi-worker-safe database claiming** (`SKIP LOCKED` + lease fencing)
-- **Anonymous per-browser task ownership** (`X-Submitter-Key`) — scoping, not
-  authentication: there are no accounts, and a key is only as secret as the
-  browser that holds it
-- Not a Celery/Kafka distributed queue and not horizontally scalable
-- Load/fault experiments use local synthetic repos and mocks — not production
-  traffic
+- **Anonymous per-browser task ownership** (`X-Submitter-Key`); the browser
+  must keep its key private
+- Load and fault tests use synthetic repositories and simulated failures

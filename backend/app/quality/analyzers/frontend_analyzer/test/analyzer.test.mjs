@@ -8,7 +8,6 @@ import test from "node:test";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const analyzer = path.resolve(here, "..", "analyzer.mjs");
-const repoRoot = path.resolve(here, "..", "..", "..", "..", "..", "..");
 
 function makeRepo(files) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "frontend-analyzer-test-"));
@@ -39,25 +38,36 @@ function itemNames(payload) {
   return payload.items.map((item) => item.name ?? item.class_name);
 }
 
-test("golden repository reports exactly two helpers and four CSS classes", () => {
-  const payload = run(repoRoot);
+test("complete build evidence verifies the source-only dead-code candidates", () => {
+  const root = makeRepo({
+    "app/page.tsx": 'export default function Page() { return <div className="used" />; }',
+    "app/globals.css": ".used { color: blue; } .unused-class { color: red; }",
+    "lib/helpers.ts": "export function unusedHelper() { return 1; }",
+    ".next/chunk.js": "export const active = 1;",
+    ".next/styles.css": ".used { color: blue; }",
+  });
+  const payload = run(root);
   assert.equal(payload.status, "completed");
-  assert.equal(payload.counts.zero_call_functions, 2);
-  assert.equal(payload.counts.css_classes, 4);
-  const functionNames = payload.items
-    .filter((item) => item.category === "frontend_zero_call_export")
-    .map((item) => item.name);
-  assert.deepEqual(functionNames.sort(), ["mockSubmitError", "mockTaskStatusNetworkError"]);
-  const cssNames = payload.items
-    .filter((item) => item.category === "frontend_unused_css_class")
-    .map((item) => item.class_name)
-    .sort();
-  assert.deepEqual(cssNames, [
-    "card-hover",
-    "focus-visible",
-    "history-status-completed",
-    "visually-hidden",
-  ]);
+  assert.deepEqual(itemNames(payload).sort(), ["unused-class", "unusedHelper"]);
+  assert.ok(payload.items.every((item) => item.confidence === "high"));
+});
+
+test("a build manifest and a script alone do not verify CSS findings", () => {
+  const root = makeRepo({
+    "app/page.tsx": "export default function Page() { return null; }",
+    "app/globals.css": ".orphan { color: red; }",
+    ".next/manifest.json": "{}",
+  });
+  const noAssets = run(root);
+  assert.equal(noAssets.status, "partial");
+  assert.equal(noAssets.build_output.available, false);
+
+  fs.writeFileSync(path.join(root, ".next", "chunk.js"), "export const active = 1;");
+  const withoutCss = run(root);
+  assert.equal(withoutCss.status, "partial");
+  assert.equal(withoutCss.build_output.available, true);
+  assert.equal(withoutCss.items[0].confidence, "medium");
+  assert.equal(withoutCss.items[0].minified_css_checked, false);
 });
 
 test("Next entry exports, barrels, side-effect imports and used imports are not dead", () => {

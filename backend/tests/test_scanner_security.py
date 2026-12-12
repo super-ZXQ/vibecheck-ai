@@ -18,7 +18,7 @@ They also verify:
 - .git directory is ignored
 - Symlink handling on Linux
 
-ALL test strings are SYNTHETIC -- correct format but NO actual validity.
+Fixtures use synthetic credentials and keys generated for the test run.
 
 Test count: 20
 """
@@ -35,6 +35,7 @@ import pytest
 from app.scanner.base import SENSITIVE_DATA_DIMENSION, Confidence, Severity
 from app.scanner.rules import PrivateKeyRule
 from app.scanner.sensitive import scan_directory
+from app.services.scan_result_service import serialize_scan_result
 
 # --- Runtime-constructed mixed-character synthetic values (NOT real credentials) ---
 _MIXED = "aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1wX2yZ3aB1cD2eF3gH4"
@@ -50,6 +51,28 @@ LOW_GITHUB = "ghp_" + "A" * 36
 LOW_AWS_KEY = "AKIA" + "X" * 16
 LOW_AWS_SECRET = "X" * 40
 LOW_GOOGLE = "AIza" + "X" * 35
+
+
+def test_release_assessment_treats_unverified_key_as_review(tmp_path, rsa_private_key):
+    (tmp_path / "Procfile").write_text("web: gunicorn app:wsgi\n", encoding="utf-8")
+    key_file = tmp_path / "key.pem"
+    key_file.write_text("-----BEGIN RSA PRIVATE KEY-----\n# placeholder\n", encoding="utf-8")
+
+    report = serialize_scan_result(scan_directory(tmp_path))
+    assessment = report["release_assessment"]
+
+    assert assessment["status"] == "review_required"
+    assert assessment["blocker_count"] == 0
+    assert assessment["review_items"][0]["rule_id"] == "R005_PRIVATE_KEY"
+
+    key_file.write_text(rsa_private_key, encoding="utf-8")
+
+    report = serialize_scan_result(scan_directory(tmp_path))
+    assessment = report["release_assessment"]
+    assert assessment["status"] == "blocked"
+    assert assessment["blocker_count"] == 1
+    assert assessment["blockers"][0]["file_path"] == "key.pem"
+    assert rsa_private_key.splitlines()[1] not in json.dumps(report)
 
 
 # ============================================================================
@@ -411,13 +434,14 @@ class TestTokenAndKeyCoverage:
         # Original token must not appear in snippet
         assert token_with_test not in r001[0].snippet_masked
 
-    def test_all_private_key_types_covered(self):
-        """Test 16: EC, PKCS8, DSA, and PGP private key markers are all detected."""
+    def test_unsupported_or_malformed_private_key_types_require_review(self):
+        """Detect these markers while requiring structural proof to block."""
         rule = PrivateKeyRule()
 
         key_types = [
             ("EC", "-----BEGIN EC PRIVATE KEY-----", "-----END EC PRIVATE KEY-----"),
             ("PKCS8", "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"),
+            ("encrypted PKCS8", "-----BEGIN ENCRYPTED PRIVATE KEY-----", "-----END ENCRYPTED PRIVATE KEY-----"),
             ("DSA", "-----BEGIN DSA PRIVATE KEY-----", "-----END DSA PRIVATE KEY-----"),
             ("PGP", "-----BEGIN PGP PRIVATE KEY BLOCK-----", "-----END PGP PRIVATE KEY BLOCK-----"),
         ]
@@ -433,8 +457,9 @@ class TestTokenAndKeyCoverage:
             assert len(findings) == 1, f"Failed to detect {key_type} private key"
             f = findings[0]
             assert f.rule_id == "R005_PRIVATE_KEY"
-            assert f.severity == Severity.CRITICAL
-            assert f.is_blocking is True
+            assert f.severity == Severity.LOW
+            assert f.is_blocking is False
+            assert f.repair_template_key == "review_private_key"
             assert f.snippet_masked == "<PRIVATE_KEY_REDACTED>"
             assert f.line_start == 1
             assert f.line_end == 3
@@ -628,12 +653,10 @@ class TestEnvTemplateHighConfidenceScan:
         # Original token must not appear in snippet
         assert SYNTH_GITHUB_TOKEN not in r001[0].snippet_masked
 
-    def test_env_example_with_private_key_produces_finding(self, tmp_path):
-        """Test 23: .env.example with private key marker produces R005 Finding."""
+    def test_env_example_with_private_key_produces_finding(self, tmp_path, rsa_private_key):
+        """A complete key still blocks even in an example file."""
         (tmp_path / ".env.example").write_text(
-            "-----BEGIN RSA PRIVATE KEY-----\n"
-            "MIIEowIBAAKCAQEA" + "D" * 400 + "\n"
-            "-----END RSA PRIVATE KEY-----\n",
+            rsa_private_key,
             encoding="utf-8",
         )
 
@@ -1911,7 +1934,7 @@ class TestIncompletePrivateKeyCount:
 
     - Many consecutive BEGINs without END: at most 1 incomplete Finding.
     - Two consecutive complete keys: 2 Findings.
-    - 10000 consecutive BEGINs: O(n), at most 1 Finding, blocking.
+    - 10000 consecutive BEGINs: O(n) and at most one review finding.
     """
 
     def test_many_begins_produce_one_finding(self):
@@ -1921,22 +1944,15 @@ class TestIncompletePrivateKeyCount:
         lines = ["-----BEGIN RSA PRIVATE KEY-----"] * 500
         findings = rule.scan_content("many_begins.pem", lines)
         assert len(findings) == 1
-        assert findings[0].is_blocking is True
+        assert findings[0].is_blocking is False
         assert findings[0].snippet_masked == "<PRIVATE_KEY_REDACTED>"
         assert "Incomplete" in findings[0].description
 
-    def test_two_complete_keys_still_two_findings(self):
+    def test_two_complete_keys_still_two_findings(self, rsa_private_key):
         """Two consecutive complete private keys produce two Findings."""
         from app.scanner.rules import PrivateKeyRule
         rule = PrivateKeyRule()
-        lines = [
-            "-----BEGIN RSA PRIVATE KEY-----",
-            "MIIEowIBAAKCAQEA" + "D" * 400,
-            "-----END RSA PRIVATE KEY-----",
-            "-----BEGIN EC PRIVATE KEY-----",
-            "MHcCAQEE" + "E" * 100,
-            "-----END EC PRIVATE KEY-----",
-        ]
+        lines = rsa_private_key.splitlines() * 2
         findings = rule.scan_content("two_keys.pem", lines)
         assert len(findings) == 2
         for f in findings:
@@ -1944,7 +1960,7 @@ class TestIncompletePrivateKeyCount:
             assert "Incomplete" not in f.description
 
     def test_10000_begins_linear_one_finding(self):
-        """10000 consecutive BEGINs: O(n), at most 1 Finding, blocking."""
+        """10000 consecutive BEGINs finish quickly with one review finding."""
         import time
 
         from app.scanner.rules import PrivateKeyRule
@@ -1956,7 +1972,7 @@ class TestIncompletePrivateKeyCount:
         elapsed = time.monotonic() - start
         # At most 1 incomplete Finding
         assert len(findings) == 1
-        assert findings[0].is_blocking is True
+        assert findings[0].is_blocking is False
         assert findings[0].snippet_masked == "<PRIVATE_KEY_REDACTED>"
         # No private key body in any field
         for f in findings:
@@ -1967,18 +1983,12 @@ class TestIncompletePrivateKeyCount:
         assert elapsed < 5.0, f"Scan took {elapsed:.2f}s for {n} lines"
 
     def test_begin_begin_end_keeps_first_begin(self):
-        """BEGIN/BEGIN/END produces ONE Finding from line 1 to line 3.
-
-        With the revised pending semantics, while a BEGIN is pending the
-        scanner ONLY looks for the matching END — the second BEGIN is
-        IGNORED. The Finding spans from the FIRST BEGIN (line 1) to the
-        END (line 3).
-        """
+        """A malformed marker sequence reports a single review across all three lines."""
         from app.scanner.rules import PrivateKeyRule
         rule = PrivateKeyRule()
         lines = [
             "-----BEGIN RSA PRIVATE KEY-----",   # line 1
-            "-----BEGIN RSA PRIVATE KEY-----",   # line 2 (ignored)
+            "-----BEGIN RSA PRIVATE KEY-----",   # line 2
             "-----END RSA PRIVATE KEY-----",     # line 3
         ]
         findings = rule.scan_content("dup_begin.pem", lines)
@@ -1986,7 +1996,7 @@ class TestIncompletePrivateKeyCount:
         f = findings[0]
         assert f.line_start == 1
         assert f.line_end == 3
-        assert f.is_blocking is True
+        assert f.is_blocking is False
         assert f.snippet_masked == "<PRIVATE_KEY_REDACTED>"
         assert "Incomplete" not in f.description
 

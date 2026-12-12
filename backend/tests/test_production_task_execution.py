@@ -35,7 +35,7 @@ from app.services.task_errors import (
     is_retryable,
 )
 from app.services.task_manager import utc_now
-from tests.conftest import save_empty_scan_for_task
+from tests.conftest import make_normal_tarball, save_empty_scan_for_task
 
 
 @pytest.fixture
@@ -83,6 +83,7 @@ def _mock_extract(tmp_path):
 class TestAtomicClaim:
     def test_concurrent_claims_unique(self, test_db, monkeypatch):
         monkeypatch.setattr(settings, "max_task_attempts", 3)
+        monkeypatch.setattr(settings, "max_running_tasks", 20)
         for i in range(20):
             task_manager.create_task(
                 f"https://github.com/u/r{i}", "u", f"r{i}"
@@ -136,7 +137,7 @@ class TestBoundedConcurrency:
                 current -= 1
             return _mock_download(tmp_path, repo_url)
 
-        def mock_extract(tarball_bytes, tmp_root=None):
+        def mock_extract(tarball_bytes, tmp_root=None, **_kwargs):
             return _mock_extract(tmp_path)
 
         tasks = [
@@ -218,6 +219,33 @@ class TestCancelAPI:
             assert resp.json()["status"] == "completed"
 
     @pytest.mark.asyncio
+    async def test_cancellation_between_download_and_extract_releases_slot(self, test_db, monkeypatch, tmp_path):
+        monkeypatch.setattr(settings, "max_running_tasks", 1)
+        repo = "https://github.com/u/cancel-after-download"
+        task, _ = await task_manager.admit_repo_task_async(repo, "u", "cancel-after-download")
+        claimed = await task_manager.claim_next_pending_async("cancelled-at-boundary")
+        assert claimed is not None and claimed.id == task.id
+        waiting, _ = await task_manager.admit_repo_task_async("https://github.com/u/queued", "u", "queued")
+        download = _mock_download(tmp_path, repo)
+        mark_running = background_runner.mark_running_async
+
+        async def cancel_at_boundary(task_id, stage, progress, *, worker_id):
+            if stage == task_manager.STAGE_EXTRACTING:
+                assert await task_manager.request_cancel_async(task_id) == "running"
+            return await mark_running(task_id, stage, progress, worker_id=worker_id)
+
+        with patch.object(background_runner, "download_tarball", return_value=download), patch.object(
+            background_runner, "mark_running_async", side_effect=cancel_at_boundary,
+        ), patch.object(background_runner, "safe_extract_to_temp") as extract:
+            await background_runner._process_task(task.id, claimed.worker_id)
+        extract.assert_not_called()
+        cancelled = await task_manager.get_task_async(task.id)
+        assert cancelled.status == "cancelled"
+        assert not download.temp_file.exists()
+        next_task = await task_manager.claim_next_pending_async("next-available-worker")
+        assert next_task is not None and next_task.id == waiting.id
+
+    @pytest.mark.asyncio
     async def test_cancel_running_cleans_and_terminal(self, test_db, monkeypatch, tmp_path):
         monkeypatch.setattr(settings, "app_env", "test")
         monkeypatch.setattr(settings, "max_task_attempts", 1)
@@ -251,6 +279,27 @@ class TestCancelAPI:
 
 
 class TestErrorClassification:
+    @pytest.mark.asyncio
+    async def test_download_total_deadline_expires_even_while_streaming(self, test_db, monkeypatch):
+        monkeypatch.setattr(settings, "download_timeout", 0.06)
+        task = task_manager.create_task("https://github.com/u/slow-download", "u", "slow-download")
+        claim = await task_manager.claim_next_pending_async("download-timeout-worker")
+        assert claim is not None and claim.id == task.id
+        closed = asyncio.Event()
+
+        async def slow_stream(_repo):
+            try:
+                while True:
+                    await asyncio.sleep(0.01)
+            finally:
+                closed.set()
+
+        with patch.object(background_runner, "download_tarball", side_effect=slow_stream):
+            await asyncio.wait_for(background_runner._process_task(task.id, claim.worker_id), timeout=2)
+        assert closed.is_set()
+        stored = await task_manager.get_task_async(task.id)
+        assert stored.status == "failed" and stored.error_code == "DOWNLOAD_TIMEOUT"
+
     def test_retryable_categories(self):
         assert is_retryable("GITHUB_RATE_LIMITED")
         assert is_retryable("DOWNLOAD_TIMEOUT")
@@ -325,6 +374,89 @@ class TestErrorClassification:
 
 
 class TestDeduplication:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("legacy_copy", [False, True])
+    async def test_reused_report_endpoints_return_destination_snapshots(self, test_db, tmp_path, legacy_copy):
+        from app.db.models import AssessmentResultRow, RepairResultRow, ScanResultRow
+        from app.db.session import get_session_factory
+        from app.main import app
+
+        repo = "https://github.com/u/versioned-results"
+        source_key, dest_key = "source-visitor-key", "destination-visitor-key"
+
+        def download_fixture(repo_url):
+            payload = make_normal_tarball()
+            archive = tmp_path / "download-versioned-results.tar.gz"
+            archive.write_bytes(payload)
+            return DownloadResult(
+                temp_file=archive,
+                repo_info=parse_repo_url(repo_url),
+                file_size=len(payload),
+                commit_sha="b" * 40,
+            )
+
+        with patch.object(
+            background_runner, "download_tarball", side_effect=download_fixture,
+        ), patch.object(
+            background_runner, "_extract_archive", wraps=background_runner._extract_archive,
+        ) as extract:
+            source, _ = await task_manager.admit_repo_task_async(repo, "u", "versioned-results", submitter_key=source_key)
+            source_claim = await task_manager.claim_next_pending_async("report-author")
+            assert source_claim is not None and source_claim.id == source.id
+            await background_runner._process_task(source.id, source_claim.worker_id)
+
+            dest, _ = await task_manager.admit_repo_task_async(repo, "u", "versioned-results", submitter_key=dest_key)
+            dest_claim = await task_manager.claim_next_pending_async("report-reuser")
+            assert dest_claim is not None and dest_claim.id == dest.id
+            await background_runner._process_task(dest.id, dest_claim.worker_id)
+
+        extract.assert_awaited_once()
+        stored = await task_manager.get_task_async(dest.id)
+        assert stored.status == "completed" and stored.reused_from_task_id == source.id
+
+        if legacy_copy:
+            from importlib import import_module
+
+            from alembic.migration import MigrationContext
+            from alembic.operations import Operations
+
+            from app.db.session import get_engine
+
+            async with get_session_factory()() as session:
+                source_assessment = await session.get(AssessmentResultRow, source.id)
+                dest_assessment = await session.get(AssessmentResultRow, dest.id)
+                source_repair = await session.get(RepairResultRow, source.id)
+                dest_repair = await session.get(RepairResultRow, dest.id)
+                dest_assessment.assessment_json = source_assessment.assessment_json
+                dest_assessment.source_scan_updated_at = source_assessment.source_scan_updated_at
+                dest_repair.repair_json = source_repair.repair_json
+                dest_repair.source_scan_updated_at = source_repair.source_scan_updated_at
+                dest_repair.source_assessment_updated_at = source_repair.source_assessment_updated_at
+                await session.commit()
+
+            def migrate(connection):
+                with Operations.context(MigrationContext.configure(connection)):
+                    import_module("migrations.versions.0006_rebind_reused_results").upgrade()
+
+            async with get_engine().begin() as connection:
+                await connection.run_sync(migrate)
+
+        headers = {"X-Submitter-Key": dest_key}
+        with TestClient(app) as client:
+            for endpoint in ("assessment", "repair-plan", "llm-analysis", "quality-report"):
+                path = f"/api/check/{dest.id}/{endpoint}"
+                response = client.get(path, headers=headers)
+                assert response.status_code == 200, endpoint
+                assert response.json()["task_id"] == dest.id
+                assert client.get(path, headers={"X-Submitter-Key": source_key}).status_code == 404
+
+        async with get_session_factory()() as session:
+            scan = await session.get(ScanResultRow, dest.id)
+            assessment = await session.get(AssessmentResultRow, dest.id)
+            repair = await session.get(RepairResultRow, dest.id)
+            assert assessment.source_scan_updated_at == repair.source_scan_updated_at == scan.updated_at.isoformat()
+            assert repair.source_assessment_updated_at == assessment.updated_at.isoformat()
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("cached_scan", [True, False])
     async def test_same_commit_reuses_only_completed_scan(
@@ -521,7 +653,7 @@ class TestRecoveryAfterRestart:
         assert stats["requeued"] == 1
         assert task_manager.get_task(t.id).status == "pending"
 
-        def mock_extract(tarball_bytes, tmp_root=None):
+        def mock_extract(tarball_bytes, tmp_root=None, **_kwargs):
             return _mock_extract(tmp_path)
 
         with patch(
@@ -637,7 +769,7 @@ class TestEventLoopNotBlocked:
 
         task = task_manager.create_task("https://github.com/u/loop", "u", "loop")
 
-        def mock_extract(tarball_bytes, tmp_root=None):
+        def mock_extract(tarball_bytes, tmp_root=None, **_kwargs):
             return _mock_extract(tmp_path)
 
         latencies = []
@@ -695,7 +827,7 @@ class TestEventLoopNotBlocked:
                 await asyncio.sleep(0.02)
                 samples.append(time.perf_counter() - t0)
 
-        def mock_extract(tarball_bytes, tmp_root=None):
+        def mock_extract(tarball_bytes, tmp_root=None, **_kwargs):
             return extract
 
         samples: list[float] = []
@@ -725,12 +857,38 @@ class TestEventLoopNotBlocked:
 
 class TestCleanupAndCancelResources:
     @pytest.mark.asyncio
+    async def test_extraction_timeout_stops_writing_before_cleanup(self, test_db, monkeypatch, tmp_path):
+        monkeypatch.setattr(settings, "extract_timeout", 0.05)
+        repo = "https://github.com/u/extraction-timeout"
+        task = task_manager.create_task(repo, "u", "extraction-timeout")
+        claim = await task_manager.claim_next_pending_async("extract-timeout-worker")
+        assert claim is not None and claim.id == task.id
+        download = _mock_download(tmp_path, repo)
+        stopped = threading.Event()
+
+        def late_extract(_archive, _root, *, dest_dir, cancel_event):
+            dest_dir.mkdir()
+            assert cancel_event.wait(timeout=2)
+            (dest_dir / "last-write.txt").touch()
+            stopped.set()
+            return ExtractionResult(dest_dir=str(dest_dir))
+
+        with patch.object(background_runner, "download_tarball", return_value=download), patch.object(
+            background_runner, "safe_extract_to_temp", side_effect=late_extract,
+        ):
+            await background_runner._process_task(task.id, claim.worker_id)
+        assert stopped.is_set()
+        assert not list(Path(settings.tmp_dir).glob("task-*"))
+        assert not download.temp_file.exists()
+        assert (await task_manager.get_task_async(task.id)).error_code == "EXTRACT_TIMEOUT"
+
+    @pytest.mark.asyncio
     async def test_temp_cleaned_after_success(self, test_db, monkeypatch, tmp_path):
         monkeypatch.setattr(settings, "app_env", "test")
         extract = _mock_extract(tmp_path)
         task = task_manager.create_task("https://github.com/u/cl", "u", "cl")
 
-        def mock_extract(tarball_bytes, tmp_root=None):
+        def mock_extract(tarball_bytes, tmp_root=None, **_kwargs):
             return extract
 
         with patch(

@@ -17,22 +17,19 @@ import { useEffect, useRef } from "react";
 
 import { CheckProgress } from "@/components/CheckProgress";
 import { ErrorState } from "@/components/ErrorState";
-import { RepairPlan } from "@/components/RepairPlan";
+import { ReleaseReadiness } from "@/components/ReleaseReadiness";
 import { ResultTabs } from "@/components/ResultTabs";
 import { ScoreSummary } from "@/components/ScoreSummary";
 import { UploadGuidance, isUploadGuidanceCode } from "@/components/UploadGuidance";
 import { useCheckTask } from "@/hooks/use-check-task";
 import { exportReport } from "@/lib/export";
 import { addHistory, entryFromTaskStatus } from "@/lib/history";
-
-// UUID v4 format validation (case-insensitive)
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+import { TASK_ID_PATTERN } from "@/lib/recheck";
 
 export default function CheckPage() {
   const params = useParams<{ task_id: string }>();
   const taskId = params.task_id;
-  const isValidUuid = UUID_REGEX.test(taskId);
+  const isValidUuid = TASK_ID_PATTERN.test(taskId);
 
   const hook = useCheckTask();
   const { startPolling } = hook;
@@ -107,64 +104,20 @@ export default function CheckPage() {
 
   // --- Completed ---
   if (state === "completed") {
-    return (
-      <main className="container">
-        <div className="page-header-row">
-          <h1 className="page-title">检测结果</h1>
-          <div className="page-header-actions">
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() =>
-                exportReport(
-                  taskId,
-                  hook.scanResult,
-                  hook.assessment,
-                  hook.repairPlan,
-                  hook.llmAnalysis,
-                  hook.qualityReport,
-                )
-              }
-            >
-              导出报告
-            </button>
-            <Link href="/" className="btn btn-secondary">
-              返回首页
-            </Link>
-          </div>
-        </div>
-        {taskStatus && <ScoreSummary taskStatus={taskStatus} />}
-        {/* key={taskId} remounts the results view when navigating between
-            tasks, so per-task UI state (active tab, filters, page, expanded
-            rows) does not leak across scans. */}
-        <ResultTabs
-          key={taskId}
-          scanResult={hook.scanResult}
-          scanResultStatus={hook.scanResultStatus}
-          assessment={hook.assessment}
-          assessmentStatus={hook.assessmentStatus}
-          repairPlan={hook.repairPlan}
-          repairPlanStatus={hook.repairPlanStatus}
-          llmAnalysis={hook.llmAnalysis}
-          llmAnalysisStatus={hook.llmAnalysisStatus}
-          qualityReport={hook.qualityReport}
-          qualityReportStatus={hook.qualityReportStatus}
-          renderRepairPlan={(plan) => <RepairPlan plan={plan} />}
-        />
-      </main>
-    );
+    return <CompletedResults taskId={taskId} hook={hook} />;
   }
 
   // --- Failed ---
   if (state === "failed") {
+    const uploadExpired = taskStatus?.error_code === "UPLOAD_INPUT_EXPIRED";
     return (
       <main className="container">
         <h1 className="page-title">检测失败</h1>
         {errorMessage && <ErrorState message={errorMessage} />}
         {isUploadGuidanceCode(taskStatus?.error_code) && <UploadGuidance />}
         <div className="page-header-actions">
-          <Link href="/" className="btn btn-primary">
-            重新检测
+          <Link href={uploadExpired ? "/?upload=1" : "/"} className="btn btn-primary">
+            {uploadExpired ? "重新上传项目" : "重新检测"}
           </Link>
           <Link href="/" className="btn btn-secondary">
             返回首页
@@ -207,6 +160,71 @@ export default function CheckPage() {
       <div className="card">
         <span className="spinner" /> 初始化中...
       </div>
+    </main>
+  );
+}
+
+function CompletedResults({
+  taskId,
+  hook,
+}: {
+  taskId: string;
+  hook: ReturnType<typeof useCheckTask>;
+}) {
+  const { taskStatus } = hook;
+  return (
+    <main className="container">
+      <div className="page-header-row">
+        <h1 className="page-title">检测结果</h1>
+        <div className="page-header-actions">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() =>
+              exportReport(
+                taskId,
+                hook.scanResult,
+                hook.assessment,
+                hook.repairPlan,
+                hook.llmAnalysis,
+                hook.qualityReport,
+              )
+            }
+          >
+            导出报告
+          </button>
+          <Link href="/" className="btn btn-secondary">
+            返回首页
+          </Link>
+        </div>
+      </div>
+      {/* key={taskId} remounts the results view when navigating between
+          tasks, so per-task UI state (active tab, filters, page, expanded
+          rows) does not leak across scans. */}
+      <ResultTabs
+        key={taskId}
+        scanResult={hook.scanResult}
+        scanResultStatus={hook.scanResultStatus}
+        assessment={hook.assessment}
+        assessmentStatus={hook.assessmentStatus}
+        repairPlan={hook.repairPlan}
+        repairPlanStatus={hook.repairPlanStatus}
+        llmAnalysis={hook.llmAnalysis}
+        llmAnalysisStatus={hook.llmAnalysisStatus}
+        qualityReport={hook.qualityReport}
+        qualityReportStatus={hook.qualityReportStatus}
+        renderOverview={(openRepairGroup) => taskStatus && (
+          <>
+            <ReleaseReadiness
+              task={taskStatus}
+              assessment={hook.scanResult?.release_assessment}
+              repairPlan={hook.repairPlan}
+              openRepairGroup={openRepairGroup}
+            />
+            <ScoreSummary taskStatus={taskStatus} />
+          </>
+        )}
+      />
     </main>
   );
 }

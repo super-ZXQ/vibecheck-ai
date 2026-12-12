@@ -16,16 +16,23 @@ _MIXED_UPPER = "ABCDEF1234567890GHIJKLMNOP"
 SYNTHETIC_GITHUB_TOKEN = "ghp_" + _MIXED[:36]
 SYNTHETIC_AWS_KEY = "AKIA" + _MIXED_UPPER[:16]
 SYNTHETIC_GOOGLE_KEY = "AIza" + _MIXED[:35]
-SYNTHETIC_PRIVATE_KEY = (
-    "-----BEGIN RSA PRIVATE KEY-----\n"
-    "MIIEowIBAAKCAQEA" + "D" * 400 + "\n"
-    "-----END RSA PRIVATE KEY-----"
-)
 SYNTHETIC_PASSWORD = 'DB_PASSWORD="s3cur3P@ssw0rd123!"'
 
 PG_URL = (
     "postgresql+asyncpg://vibecheck:vibecheck@127.0.0.1:5432/vibecheck_test"
 )
+
+
+@pytest.fixture(scope="session")
+def rsa_private_key() -> str:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption(),
+    ).decode("ascii")
 
 
 def _test_database_url() -> str:

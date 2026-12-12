@@ -13,14 +13,13 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 
 import { ErrorState } from "@/components/ErrorState";
+import { useProjectUpload } from "@/hooks/use-project-upload";
 import {
   ApiConfigError,
   ApiHttpError,
   ApiNetworkError,
   ApiRequestTimeoutError,
   submitCheck,
-  submitUpload,
-  type UploadMode,
 } from "@/lib/api";
 import {
   CONFIG_ERROR_MESSAGE,
@@ -28,12 +27,8 @@ import {
   NETWORK_ERROR_MESSAGE,
 } from "@/lib/error-messages";
 import { clearHistory, getHistory, type HistoryEntry } from "@/lib/history";
+import { readComparisonTaskId, resultHref } from "@/lib/recheck";
 import { normalizeGitHubRepoUrl } from "@/lib/repository-url.mjs";
-
-// Upload convenience pre-check (the backend enforces authoritative caps).
-const UPLOAD_SINGLE_FILE_LIMIT = 25 * 1024 * 1024;
-const UPLOAD_TOTAL_LIMIT = 200 * 1024 * 1024;
-const UPLOAD_FILE_COUNT_LIMIT = 2000;
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -156,11 +151,11 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
-  const [archiveFile, setArchiveFile] = useState<File | null>(null);
-  const [folderFiles, setFolderFiles] = useState<File[]>([]);
-  const [uploading, setUploading] = useState(false);
-  const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadHighlight, setUploadHighlight] = useState(false);
+  const [baseline, setBaseline] = useState<string | null>(null);
+  const {
+    archiveFile, folderFiles, uploading, uploadError, handleArchivePick, handleFolderPick, handleUpload,
+  } = useProjectUpload(baseline);
   const uploadCardRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -170,10 +165,14 @@ export default function Home() {
   // ?upload=1 (from the failure-page guidance) scrolls to and highlights
   // the upload card so the user can switch to a local upload directly.
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    if (new URLSearchParams(window.location.search).get("upload") !== "1") {
-      return;
+    const params = new URLSearchParams(window.location.search);
+    const comparisonId = readComparisonTaskId(params);
+    setBaseline(comparisonId);
+    const repo = params.get("repo");
+    if (repo && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(repo)) {
+      setRepoUrl(repo);
     }
+    if (params.get("upload") !== "1") return;
     setUploadHighlight(true);
     const scrollTimer = setTimeout(() => {
       uploadCardRef.current?.scrollIntoView({
@@ -200,7 +199,7 @@ export default function Home() {
     try {
       const response = await submitCheck(normalized);
       // Redirect to check page — polling happens there
-      router.push(`/check/${response.task_id}`);
+      router.push(resultHref(response.task_id, baseline));
     } catch (err) {
       if (err instanceof ApiConfigError) {
         setError(CONFIG_ERROR_MESSAGE);
@@ -215,63 +214,6 @@ export default function Home() {
         setError(getErrorMessage(null));
       }
       setLoading(false);
-    }
-  };
-
-  const handleArchivePick = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const picked = e.target.files?.[0] ?? null;
-    setArchiveFile(picked);
-    setFolderFiles([]);
-    setUploadError(null);
-  };
-
-  const handleFolderPick = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const picked = e.target.files ? Array.from(e.target.files) : [];
-    setFolderFiles(picked);
-    setArchiveFile(null);
-    setUploadError(null);
-  };
-
-  const handleUpload = async () => {
-    const mode: UploadMode = archiveFile ? "archive" : "folder";
-    const files = archiveFile ? [archiveFile] : folderFiles;
-    if (!files.length || uploading) return;
-
-    // Convenience pre-checks — the backend caps are authoritative.
-    const total = files.reduce((sum, f) => sum + f.size, 0);
-    if (files.some((f) => f.size > UPLOAD_SINGLE_FILE_LIMIT)) {
-      setUploadError("单个文件不能超过 25MB，请压缩或拆分后重试。");
-      return;
-    }
-    if (total > UPLOAD_TOTAL_LIMIT) {
-      setUploadError("上传内容总量不能超过 200MB，请精简后重试。");
-      return;
-    }
-    if (files.length > UPLOAD_FILE_COUNT_LIMIT) {
-      setUploadError("文件数量不能超过 2000 个，请精简后重试。");
-      return;
-    }
-
-    setUploading(true);
-    setUploadError(null);
-
-    try {
-      const response = await submitUpload(mode, files);
-      router.push(`/check/${response.task_id}`);
-    } catch (err) {
-      if (err instanceof ApiConfigError) {
-        setUploadError(CONFIG_ERROR_MESSAGE);
-      } else if (err instanceof ApiHttpError) {
-        setUploadError(getErrorMessage(err.errorCode));
-      } else if (
-        err instanceof ApiNetworkError ||
-        err instanceof ApiRequestTimeoutError
-      ) {
-        setUploadError(NETWORK_ERROR_MESSAGE);
-      } else {
-        setUploadError(getErrorMessage(null));
-      }
-      setUploading(false);
     }
   };
 
@@ -296,10 +238,11 @@ export default function Home() {
         <div className="hero-badge-row">
           <FeaturePill>安全下载</FeaturePill>
           <FeaturePill>敏感信息扫描</FeaturePill>
-          <FeaturePill>上线评分</FeaturePill>
+          <FeaturePill>上线判定</FeaturePill>
           <FeaturePill>AI 分析</FeaturePill>
         </div>
 
+        {baseline && <p className="upload-hint">提交修复后的同一个项目，即可与上次报告对比。</p>}
         <div className="hero-form-card">
           <form onSubmit={handleSubmit}>
             <div className="input-group">

@@ -75,6 +75,7 @@ _ERROR_CODE_CATEGORY: dict[str, str] = {
     "UNSAFE_ARCHIVE": INVALID_ARCHIVE,
     "INVALID_ARCHIVE": INVALID_ARCHIVE,
     "INVALID_UPLOAD": INVALID_ARCHIVE,
+    "UPLOAD_INPUT_EXPIRED": INTERNAL_PERMANENT,
     "UPLOAD_TOO_LARGE": DOWNLOAD_TOO_LARGE,
     "EXTRACTION_LIMIT_EXCEEDED": EXTRACTION_LIMIT_EXCEEDED,
     "EXTRACT_TIMEOUT": INTERNAL_TRANSIENT,
@@ -130,6 +131,7 @@ def decide_retry(
     error_code: str | None,
     attempt_count: int,
     category: str | None = None,
+    max_attempts: int | None = None,
 ) -> RetryDecision:
     """Decide whether a failed attempt should be re-queued.
 
@@ -139,8 +141,8 @@ def decide_retry(
     from datetime import datetime, timedelta, timezone
 
     cat = category or category_for_error_code(error_code)
-    max_attempts = max(1, settings.max_task_attempts)
-    if not is_retryable(cat) or attempt_count >= max_attempts:
+    limit = max(1, max_attempts if max_attempts is not None else settings.max_task_attempts)
+    if not is_retryable(cat) or attempt_count >= limit:
         return RetryDecision(False, cat, None)
 
     delay = compute_backoff_seconds(attempt_count)

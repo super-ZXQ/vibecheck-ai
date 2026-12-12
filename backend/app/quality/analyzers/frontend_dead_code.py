@@ -170,9 +170,7 @@ def _item_from_payload(payload: dict[str, Any]) -> QualityItem | None:
         line_start=line if isinstance(line, int) else None,
         line_end=line if isinstance(line, int) else None,
     )
-    item_id = (
-        f"frontend-{category}-{_file_token(file_path)}-{line or 0}-{name}"
-    )
+    item_id = f"frontend-{category}-{_file_token(f'{file_path}|{line}|{name}')}"
     return QualityItem(
         item_id=item_id,
         dimension=DIMENSION_FRONTEND_DEAD_CODE,

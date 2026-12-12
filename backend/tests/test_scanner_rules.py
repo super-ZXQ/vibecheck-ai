@@ -1,11 +1,14 @@
 """Tests for individual scanner rules.
 
-ALL test strings are SYNTHETIC -- correct format but NO actual validity.
-No real credentials are used.
+Test strings are synthetic. Private keys are generated for the test run
+and have no connection to a service.
 
 Test count: 28
 """
 
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from app.scanner.base import Confidence, Finding, FindingType, Severity
 from app.scanner.rules import (
@@ -186,20 +189,16 @@ class TestGoogleAPIKeyRule:
 
 
 # ============================================================================
-# --- Private key detection (3 tests) ---
+# --- Private key detection ---
 # ============================================================================
 
 class TestPrivateKeyRule:
     """Tests for R005 PrivateKeyRule."""
 
-    def test_private_key_rsa_detected(self):
+    def test_private_key_rsa_detected(self, rsa_private_key):
         """RSA private key with BEGIN/END is detected."""
         rule = PrivateKeyRule()
-        lines = [
-            "-----BEGIN RSA PRIVATE KEY-----",
-            "MIIEowIBAAKCAQEA" + "D" * 400,
-            "-----END RSA PRIVATE KEY-----",
-        ]
+        lines = rsa_private_key.splitlines()
         findings = rule.scan_content("id_rsa", lines)
 
         assert len(findings) == 1
@@ -209,27 +208,28 @@ class TestPrivateKeyRule:
         assert f.is_blocking is True
         assert f.snippet_masked == "<PRIVATE_KEY_REDACTED>"
         assert f.line_start == 1
-        assert f.line_end == 3
+        assert f.line_end == len(lines)
 
     def test_private_key_openssh_detected(self):
         """OPENSSH private key with BEGIN/END is detected."""
         rule = PrivateKeyRule()
-        lines = [
-            "-----BEGIN OPENSSH PRIVATE KEY-----",
-            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAA",
-            "-----END OPENSSH PRIVATE KEY-----",
-        ]
+        lines = ed25519.Ed25519PrivateKey.generate().private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.OpenSSH,
+            serialization.NoEncryption(),
+        ).decode("ascii").splitlines()
         findings = rule.scan_content("id_ed25519", lines)
 
         assert len(findings) == 1
         f = findings[0]
         assert f.rule_id == "R005_PRIVATE_KEY"
+        assert f.is_blocking is True
         assert f.snippet_masked == "<PRIVATE_KEY_REDACTED>"
         assert f.line_start == 1
-        assert f.line_end == 3
+        assert f.line_end == len(lines)
 
-    def test_private_key_missing_end_blocking(self):
-        """BEGIN without END is still blocking, snippet is <PRIVATE_KEY_REDACTED>."""
+    def test_private_key_missing_end_requires_review(self):
+        """An incomplete envelope is masked and reported for review."""
         rule = PrivateKeyRule()
         lines = [
             "-----BEGIN RSA PRIVATE KEY-----",
@@ -240,10 +240,24 @@ class TestPrivateKeyRule:
 
         assert len(findings) == 1
         f = findings[0]
-        assert f.is_blocking is True
+        assert f.is_blocking is False
+        assert f.repair_template_key == "review_private_key"
         assert f.snippet_masked == "<PRIVATE_KEY_REDACTED>"
         # Description should mention incomplete
         assert "Incomplete" in f.description or "without" in f.description.lower()
+
+    def test_private_key_marker_table_is_ignored(self):
+        source_line = '"-----BEGIN RSA PRIVATE KEY-----": "-----END RSA PRIVATE KEY-----",'
+
+        assert PrivateKeyRule().scan_content("markers.py", [source_line]) == []
+
+    def test_inline_private_key_with_escaped_newlines_is_detected(self, rsa_private_key):
+        encoded_value = rsa_private_key.strip().replace("\n", r"\n")
+        findings = PrivateKeyRule().scan_content("config.env", [f'KEY="{encoded_value}"'])
+
+        assert len(findings) == 1
+        assert findings[0].is_blocking is True
+        assert findings[0].line_start == findings[0].line_end == 1
 
 
 # ============================================================================
@@ -1141,23 +1155,16 @@ class TestUnquotedCompoundKeyRules:
 
 
 # ============================================================================
-# --- Private key linear complexity tests (4 tests) ---
+# --- Private key pairing and masking ---
 # ============================================================================
 
 class TestPrivateKeyLinearComplexity:
     """Verify private key scanning is O(n) — no quadratic behavior."""
 
-    def test_two_consecutive_complete_keys(self):
+    def test_two_consecutive_complete_keys(self, rsa_private_key):
         """Two consecutive complete private keys produce two Findings."""
         rule = PrivateKeyRule()
-        lines = [
-            "-----BEGIN RSA PRIVATE KEY-----",
-            "MIIEowIBAAKCAQEA" + "D" * 400,
-            "-----END RSA PRIVATE KEY-----",
-            "-----BEGIN EC PRIVATE KEY-----",
-            "MHcCAQEE" + "E" * 100,
-            "-----END EC PRIVATE KEY-----",
-        ]
+        lines = rsa_private_key.splitlines() * 2
         findings = rule.scan_content("id_rsa", lines)
         assert len(findings) == 2
         # Both should be complete (not incomplete)
@@ -1165,64 +1172,14 @@ class TestPrivateKeyLinearComplexity:
             assert "Incomplete" not in f.description
             assert f.is_blocking is True
 
-    def test_many_begins_without_end_linear(self):
-        """Many BEGINs without END do NOT cause quadratic scanning.
+    def test_unclosed_marker_leaves_following_complete_key_detectable(self, rsa_private_key):
+        lines = ["-----BEGIN RSA PRIVATE KEY-----", *rsa_private_key.splitlines()]
+        findings = PrivateKeyRule().scan_content("keys.pem", lines)
 
-        Uses a CountingStr wrapper to verify that str.contains (via 'in')
-        is called at most a constant multiple of the number of lines.
-
-        With the pending semantics, while a BEGIN is pending the scanner
-        ONLY looks for the matching END — new BEGINs are ignored. So 500
-        consecutive BEGINs produce at most 1 incomplete Finding (the
-        FIRST BEGIN), not 500.
-        """
-        call_count = 0
-
-        class CountingStr:
-            """Wrapper that counts 'in' (contains) operations."""
-            def __init__(self, s):
-                self._s = s
-            def __contains__(self, item):
-                nonlocal call_count
-                call_count += 1
-                return item in self._s
-            def __getattr__(self, name):
-                return getattr(self._s, name)
-
-        rule = PrivateKeyRule()
-        n = 500
-        lines = ["-----BEGIN RSA PRIVATE KEY-----"] * n
-        # Wrap each line to count contains calls
-        wrapped = [CountingStr(line) for line in lines]
-        findings = rule.scan_content("test_keys", wrapped)
-
-        # Should produce at most 1 incomplete finding (not n)
         assert len(findings) == 1
-        # The one finding should be blocking
-        for f in findings:
-            assert f.is_blocking is True
-            assert f.snippet_masked == "<PRIVATE_KEY_REDACTED>"
-            assert "Incomplete" in f.description
-        # contains calls should be O(n), not O(n²)
-        # With nested loops it would be ~n²/2. With linear it should be ~2n.
-        assert call_count <= n * 10, (
-            f"Expected O(n) contains calls, got {call_count} for {n} lines"
-        )
-
-    def test_missing_end_still_blocking(self):
-        """BEGIN without END still produces a blocking Finding."""
-        rule = PrivateKeyRule()
-        lines = [
-            "-----BEGIN RSA PRIVATE KEY-----",
-            "MIIEowIBAAKCAQEA" + "D" * 400,
-            "# no end marker here",
-        ]
-        findings = rule.scan_content("broken_key", lines)
-        assert len(findings) == 1
-        f = findings[0]
-        assert f.is_blocking is True
-        assert f.snippet_masked == "<PRIVATE_KEY_REDACTED>"
-        assert "Incomplete" in f.description
+        assert findings[0].is_blocking is True
+        assert findings[0].line_start == 2
+        assert findings[0].line_end == len(lines)
 
     def test_complete_key_body_not_in_output(self):
         """Private key body content NEVER appears in any Finding field."""

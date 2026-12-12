@@ -11,12 +11,14 @@ import concurrent.futures
 import logging
 from collections.abc import Coroutine
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, TypeVar
 
 from app.core.config import settings
 from app.core.error_codes import get_error_message
 from app.core.scanner_version import SCANNER_VERSION
 from app.core.task_access import hash_submitter_key
+from app.core.task_handoff import configured_handoff_key_id
 from app.db.repositories import results as result_repo
 from app.db.repositories import tasks as task_repo
 from app.db.repositories.tasks import (
@@ -38,6 +40,7 @@ from app.db.repositories.tasks import (
 )
 from app.db.session import get_session_factory
 from app.services import metrics as metrics_mod
+from app.services.task_input_service import add_task_credentials, store_task_upload
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +57,7 @@ async def admit_repo_task_async(
     submitter_key: str | None = None,
     task_id: str | None = None,
     allow_result_reuse: bool = True,
+    task_credentials: dict[str, str] | None = None,
 ) -> tuple[TaskRecord, bool]:
     """Async admission wrapper for API routes."""
     factory = get_session_factory()
@@ -69,7 +73,10 @@ async def admit_repo_task_async(
                 submitter_key=submitter_key,
                 task_id=task_id,
                 allow_result_reuse=allow_result_reuse,
+                handoff_key_id=configured_handoff_key_id() if task_credentials is not None else None,
             )
+            if created and task_credentials is not None:
+                add_task_credentials(session, task.id, task_credentials)
             await session.commit()
             return task, created
         except QueueCapacityError:
@@ -107,10 +114,21 @@ async def admit_upload_task_async(
     max_attempts: int | None = None,
     submitter_key: str | None = None,
     task_id: str | None = None,
+    staged_source: Path | None = None,
+    task_credentials: dict[str, str] | None = None,
 ) -> TaskRecord:
     factory = get_session_factory()
     async with factory() as session:
         try:
+            key_id = configured_handoff_key_id() if staged_source is not None or task_credentials is not None else None
+            if staged_source is not None:
+                if task_id is None:
+                    raise ValueError("Staged uploads require an assigned task ID")
+                if await task_repo.get_pending_count(session) >= settings.max_pending_tasks:
+                    raise QueueCapacityError("pending task queue is full")
+                # The deferred foreign key permits streaming before the queue
+                # capacity lock. The upload and its task still commit together.
+                await store_task_upload(session, task_id, staged_source)
             task = await task_repo.admit_upload_task(
                 session,
                 repo_url,
@@ -119,7 +137,10 @@ async def admit_upload_task_async(
                 max_attempts=max_attempts,
                 submitter_key=submitter_key,
                 task_id=task_id,
+                handoff_key_id=key_id,
             )
+            if task_credentials is not None:
+                add_task_credentials(session, task.id, task_credentials)
             await session.commit()
             return task
         except QueueCapacityError:
@@ -267,8 +288,17 @@ async def get_task_async(task_id: str) -> TaskRecord | None:
     return await _with_session(task_repo.get_task, task_id)
 
 
+async def has_incompatible_task_inputs_async() -> bool:
+    return await _with_session(task_repo.has_incompatible_task_inputs)
+
+
 async def claim_next_pending_async(worker_id: str) -> TaskRecord | None:
-    return await _with_session(task_repo.claim_next_pending, worker_id)
+    async with get_session_factory()() as session:
+        task = await task_repo.claim_next_pending(session, worker_id)
+        if task is not None and task.attempt_count > 1:
+            await result_repo.clear_attempt_results(session, task.id)
+        await session.commit()
+        return task
 
 
 async def mark_running_async(
@@ -355,8 +385,8 @@ async def touch_heartbeat_async(task_id: str, worker_id: str | None = None) -> b
     return await _with_session(task_repo.touch_heartbeat, task_id, worker_id)
 
 
-async def mark_cancelled_async(task_id: str) -> bool:
-    return await _with_session(task_repo.mark_cancelled, task_id)
+async def mark_cancelled_async(task_id: str, *, worker_id: str | None = None) -> bool:
+    return await _with_session(task_repo.mark_cancelled, task_id, worker_id=worker_id)
 
 
 async def is_cancel_requested_async(task_id: str) -> bool:
@@ -367,8 +397,10 @@ async def has_claimable_pending_async() -> bool:
     return await _with_session(task_repo.has_claimable_pending)
 
 
-async def set_resolved_commit_sha_async(task_id: str, commit_sha: str | None) -> None:
-    await _with_session(task_repo.set_resolved_commit_sha, task_id, commit_sha)
+async def set_resolved_commit_sha_async(
+    task_id: str, commit_sha: str | None, *, worker_id: str | None = None
+) -> None:
+    await _with_session(task_repo.set_resolved_commit_sha, task_id, commit_sha, worker_id=worker_id)
 
 
 async def find_completed_by_repo_sha_async(
@@ -392,10 +424,23 @@ async def complete_as_reused_async(
         if (
             task is None
             or not task.allow_result_reuse
-            or not source_task.allow_result_reuse
             or task.cancelled_at is not None
             or task.status not in (STATUS_PENDING, STATUS_RUNNING)
             or (worker_id is not None and task.worker_id != worker_id)
+        ):
+            return False
+        # Keep retention from removing a source report partway through the copy.
+        source = await session.get(TaskRow, source_task.id, with_for_update={"read": True})
+        require_commit = worker_id is not None or task.resolved_commit_sha is not None
+        if (
+            source is None
+            or source.status != STATUS_COMPLETED
+            or not source.allow_result_reuse
+            or task_repo.normalize_repo_url(task.repo_url) != task_repo.normalize_repo_url(source.repo_url)
+            or task.scanner_version != source.scanner_version
+            or (require_commit and (
+                not task.resolved_commit_sha or task.resolved_commit_sha != source.resolved_commit_sha
+            ))
         ):
             return False
         existing_scan = await session.scalar(
@@ -403,15 +448,15 @@ async def complete_as_reused_async(
         )
         if existing_scan is not None:
             return False
-        if not await result_repo.copy_task_results(session, source_task.id, new_task_id):
+        if not await result_repo.copy_task_results(session, source.id, new_task_id):
             return False
         completed = await task_repo.mark_completed(
             session,
             new_task_id,
-            file_count=source_task.file_count or 0,
-            total_size=source_task.total_size or 0,
-            top_level_dir=source_task.top_level_dir or "reused",
-            reused_from_task_id=source_task.id,
+            file_count=source.file_count or 0,
+            total_size=source.total_size or 0,
+            top_level_dir=source.top_level_dir or "reused",
+            reused_from_task_id=source.id,
             worker_id=worker_id,
         )
         if not completed:

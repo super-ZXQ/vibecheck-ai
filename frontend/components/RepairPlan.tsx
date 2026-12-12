@@ -22,50 +22,58 @@ interface RepairPlanProps {
   plan: RepairPlanType;
 }
 
+function RepairPlanSummary({ summary, status }: {
+  summary: RepairPlanType["summary"];
+  status: RepairPlanType["plan_status"];
+}) {
+  return (
+    <div className="card">
+      <div style={{ display: "flex", gap: "24px", flexWrap: "wrap" }}>
+        <div>
+          <div className="stage-label">计划状态</div>
+          <div style={{ fontWeight: 600 }}>
+            {status === "complete" ? "完整" : "部分"}
+          </div>
+        </div>
+        <div>
+          <div className="stage-label">修复组总数</div>
+          <div style={{ fontWeight: 600 }}>{summary.total_repair_groups}</div>
+        </div>
+        <div>
+          <div className="stage-label">阻断修复组</div>
+          <div style={{ fontWeight: 600, color: summary.blocking_repair_groups > 0 ? "#991b1b" : undefined }}>
+            {summary.blocking_repair_groups}
+          </div>
+        </div>
+      </div>
+
+      {summary.coverage_warning && (
+        <div className="error-box" style={{ marginTop: "0.75rem" }}>
+          覆盖率警告：部分扫描结果不完整，修复计划可能不全面。
+        </div>
+      )}
+
+      {summary.manual_review_required && (
+        <div className="error-box" style={{ marginTop: "0.75rem" }}>
+          需要人工审查：部分问题需要手动确认。
+        </div>
+      )}
+
+      {summary.groups_truncated && (
+        <div style={{ marginTop: "0.5rem", fontSize: "0.85rem", color: "#854d0e" }}>
+          修复组列表已截断，仅显示部分修复组。
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function RepairPlan({ plan }: RepairPlanProps) {
   const { summary, repair_groups, verification_steps, agent_prompt, plan_status } = plan;
 
   return (
     <div>
-      {/* --- Plan summary --- */}
-      <div className="card">
-        <div style={{ display: "flex", gap: "24px", flexWrap: "wrap" }}>
-          <div>
-            <div className="stage-label">计划状态</div>
-            <div style={{ fontWeight: 600 }}>
-              {plan_status === "complete" ? "完整" : "部分"}
-            </div>
-          </div>
-          <div>
-            <div className="stage-label">修复组总数</div>
-            <div style={{ fontWeight: 600 }}>{summary.total_repair_groups}</div>
-          </div>
-          <div>
-            <div className="stage-label">阻断修复组</div>
-            <div style={{ fontWeight: 600, color: summary.blocking_repair_groups > 0 ? "#991b1b" : undefined }}>
-              {summary.blocking_repair_groups}
-            </div>
-          </div>
-        </div>
-
-        {summary.coverage_warning && (
-          <div className="error-box" style={{ marginTop: "0.75rem" }}>
-            覆盖率警告：部分扫描结果不完整，修复计划可能不全面。
-          </div>
-        )}
-
-        {summary.manual_review_required && (
-          <div className="error-box" style={{ marginTop: "0.75rem" }}>
-            需要人工审查：部分问题需要手动确认。
-          </div>
-        )}
-
-        {summary.groups_truncated && (
-          <div style={{ marginTop: "0.5rem", fontSize: "0.85rem", color: "#854d0e" }}>
-            修复组列表已截断，仅显示部分修复组。
-          </div>
-        )}
-      </div>
+      <RepairPlanSummary summary={summary} status={plan_status} />
 
       {/* --- Repair groups --- */}
       <div style={{ marginTop: "1rem" }}>
@@ -79,6 +87,8 @@ export function RepairPlan({ plan }: RepairPlanProps) {
           repair_groups.map((group, i) => (
             <div
               key={group.group_id || i}
+              id={`repair-group-${group.group_id}`}
+              tabIndex={-1}
               className={`repair-group ${group.blocking ? "repair-group-blocking" : ""}`}
             >
               <div className="repair-group-header">

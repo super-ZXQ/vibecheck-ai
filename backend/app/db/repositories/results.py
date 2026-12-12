@@ -6,6 +6,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -16,11 +17,30 @@ from app.db.models import (
     ScanResultRow,
     TaskRow,
 )
-from app.db.repositories.tasks import STATUS_COMPLETED
+from app.db.repositories.tasks import STATUS_COMPLETED, STATUS_RUNNING
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+async def lock_result_claim(session: AsyncSession, task_id: str, worker_id: str) -> bool:
+    """Fence report writes in the same transaction as the result mutation."""
+    row = await session.get(TaskRow, task_id, with_for_update=True, populate_existing=True)
+    return (
+        row is not None
+        and row.status == STATUS_RUNNING
+        and row.worker_id == worker_id
+        and row.cancelled_at is None
+        and row.lease_expires_at is not None
+        and row.lease_expires_at > _now()
+    )
+
+
+async def clear_attempt_results(session: AsyncSession, task_id: str) -> None:
+    """Discard prior attempt snapshots, including optional report stages."""
+    for table in (ScanResultRow, AssessmentResultRow, RepairResultRow, LlmAnalysisResultRow, QualityCheckResultRow):
+        await session.execute(delete(table).where(table.task_id == task_id))
 
 
 def _as_dt(value):
@@ -104,22 +124,23 @@ async def save_scan_result(
 
 
 async def get_scan_result(session: AsyncSession, task_id: str) -> dict[str, Any] | None:
-    import json as _json
     row = await session.get(ScanResultRow, task_id)
     if row is None:
         return None
-    raw = row.result_json
+    return _scan_payload(row.result_json, row.summary_json)
+
+
+def _scan_payload(raw: Any, summary: Any) -> dict[str, Any]:
     if isinstance(raw, str):
-        data = _json.loads(raw)
+        data = json.loads(raw)
     elif isinstance(raw, dict):
         data = dict(raw)
     else:
         data = {}
-    sj = row.summary_json
-    if isinstance(sj, str):
-        data["summary"] = _json.loads(sj)
-    elif sj:
-        data["summary"] = sj
+    if isinstance(summary, str):
+        data["summary"] = json.loads(summary)
+    elif summary:
+        data["summary"] = summary
     return data
 
 
@@ -195,9 +216,12 @@ async def save_assessment(
     score: int,
     verdict: str,
     source_scan_updated_at: str,
-) -> None:
+) -> dict[str, Any]:
     now = _now()
     existing = await session.get(AssessmentResultRow, task_id)
+    created = existing.created_at if existing is not None else now
+    snapshot = {**assessment_json, "created_at": created.isoformat(), "updated_at": now.isoformat()}
+    encoded = json.dumps(snapshot, ensure_ascii=False)
     if existing is None:
         session.add(
             AssessmentResultRow(
@@ -205,33 +229,25 @@ async def save_assessment(
                 schema_version=schema_version,
                 policy_version=policy_version,
                 assessment_scope=assessment_scope,
-                assessment_json=(  # type: ignore[arg-type]
-                
-                json.dumps(assessment_json, ensure_ascii=False)
-                if isinstance(assessment_json, dict)
-                else assessment_json
-            ),
+                assessment_json=encoded,
                 score=score,
                 verdict=verdict,
                 source_scan_updated_at=source_scan_updated_at,
-                created_at=_as_dt(now),
-                updated_at=_as_dt(now),
+                created_at=created,
+                updated_at=now,
             )
         )
     else:
         existing.schema_version = schema_version
         existing.policy_version = policy_version
         existing.assessment_scope = assessment_scope
-        existing.assessment_json = (  # type: ignore[assignment]
-            json.dumps(assessment_json, ensure_ascii=False)
-            if isinstance(assessment_json, dict)
-            else assessment_json
-        )
+        existing.assessment_json = encoded
         existing.score = score
         existing.verdict = verdict
         existing.source_scan_updated_at = source_scan_updated_at
         existing.updated_at = now
     await session.flush()
+    return snapshot
 
 
 async def get_repair_plan_available(session: AsyncSession, task_id: str) -> bool:
@@ -239,19 +255,28 @@ async def get_repair_plan_available(session: AsyncSession, task_id: str) -> bool
     return row is not None
 
 
-async def get_repair_plan(session: AsyncSession, task_id: str) -> dict[str, Any] | None:
-    import json as _json
-    row = await session.get(RepairResultRow, task_id)
+async def get_repair_sources(session: AsyncSession, task_id: str) -> dict[str, Any] | None:
+    """Read the scan payload and its assessment in one PostgreSQL statement."""
+    query = (
+        select(
+            ScanResultRow.result_json,
+            ScanResultRow.summary_json,
+            ScanResultRow.updated_at.label("scan_updated_at"),
+            AssessmentResultRow.assessment_json,
+            AssessmentResultRow.updated_at.label("assessment_updated_at"),
+            AssessmentResultRow.policy_version.label("assessment_policy_version"),
+            AssessmentResultRow.source_scan_updated_at,
+        )
+        .select_from(ScanResultRow)
+        .join(AssessmentResultRow, AssessmentResultRow.task_id == ScanResultRow.task_id)
+        .where(ScanResultRow.task_id == task_id)
+    )
+    row = (await session.execute(query)).mappings().one_or_none()
     if row is None:
         return None
-    raw = row.repair_json
-    if isinstance(raw, dict):
-        return dict(raw)
-    if raw is None:
-        return None
-    if isinstance(raw, str):
-        return _json.loads(raw)  # may raise; caller maps to domain error
-    return dict(raw)
+    data = dict(row)
+    data["scan_result"] = _scan_payload(data.pop("result_json"), data.pop("summary_json"))
+    return data
 
 
 async def get_repair_plan_with_columns(
@@ -275,6 +300,10 @@ async def get_repair_plan_with_columns(
     else:
         data = dict(raw)
     columns = {
+        "task_id": row.task_id,
+        "schema_version": row.schema_version,
+        "policy_version": row.policy_version,
+        "repair_scope": row.repair_scope,
         "plan_status": row.plan_status,
         "total_repair_groups": row.total_repair_groups,
         "blocking_repair_groups": row.blocking_repair_groups,
@@ -303,9 +332,12 @@ async def save_repair_plan(
     source_assessment_policy_version: str,
     created_at: Any | None = None,
     updated_at: Any | None = None,
-) -> None:
+) -> dict[str, Any]:
     now = _as_dt(updated_at) if updated_at is not None else _now()
     existing = await session.get(RepairResultRow, task_id)
+    created = existing.created_at if existing is not None else _as_dt(created_at or now)
+    snapshot = {**repair_json, "created_at": created.isoformat(), "updated_at": now.isoformat()}
+    encoded = json.dumps(snapshot, ensure_ascii=False)
     if existing is None:
         session.add(
             RepairResultRow(
@@ -313,19 +345,14 @@ async def save_repair_plan(
                 schema_version=schema_version,
                 policy_version=policy_version,
                 repair_scope=repair_scope,
-                repair_json=(  # type: ignore[arg-type]
-                
-                json.dumps(repair_json, ensure_ascii=False)
-                if isinstance(repair_json, dict)
-                else repair_json
-            ),
+                repair_json=encoded,
                 plan_status=plan_status,
                 total_repair_groups=total_repair_groups,
                 blocking_repair_groups=blocking_repair_groups,
                 source_scan_updated_at=source_scan_updated_at,
                 source_assessment_updated_at=source_assessment_updated_at,
                 source_assessment_policy_version=source_assessment_policy_version,
-                created_at=_as_dt(created_at) if created_at is not None else now,
+                created_at=created,
                 updated_at=now,
             )
         )
@@ -333,11 +360,7 @@ async def save_repair_plan(
         existing.schema_version = schema_version
         existing.policy_version = policy_version
         existing.repair_scope = repair_scope
-        existing.repair_json = (  # type: ignore[assignment]
-            json.dumps(repair_json, ensure_ascii=False)
-            if isinstance(repair_json, dict)
-            else repair_json
-        )
+        existing.repair_json = encoded
         existing.plan_status = plan_status
         existing.total_repair_groups = total_repair_groups
         existing.blocking_repair_groups = blocking_repair_groups
@@ -346,6 +369,7 @@ async def save_repair_plan(
         existing.source_assessment_policy_version = source_assessment_policy_version
         existing.updated_at = _as_dt(now)
     await session.flush()
+    return snapshot
 
 
 async def get_llm_analysis_available(session: AsyncSession, task_id: str) -> bool:
@@ -472,6 +496,9 @@ async def load_status_enrichment(task_id: str) -> dict[str, Any]:
             "quality_report_available": False,
             "quality_report_url": None,
         }
+        task = await session.get(TaskRow, task_id)
+        if task is not None and task.status == STATUS_COMPLETED:
+            out.update(file_count=task.file_count, total_size=task.total_size, top_level_dir=task.top_level_dir)
         summary = await get_scan_summary(session, task_id)
         out["scan_summary"] = summary
         out["report_url"] = f"/api/check/{task_id}/result" if summary is not None else None
@@ -492,118 +519,161 @@ async def load_status_enrichment(task_id: str) -> dict[str, Any]:
         return out
 
 
+def _report_object(raw: Any) -> dict[str, Any]:
+    payload = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(payload, dict):
+        raise TypeError("report payload is not an object")
+    return payload
+
+
+def _copy_payload(raw: Any, source_id: str, dest_id: str, **metadata: str) -> str:
+    payload = _report_object(raw)
+    if payload.get("task_id") != source_id:
+        raise ValueError("source report task identity does not match")
+    return json.dumps({**payload, "task_id": dest_id, **metadata}, ensure_ascii=False)
+
+
+def _copy_scan(row: ScanResultRow, task_id: str, now: datetime) -> ScanResultRow:
+    _report_object(row.result_json)
+    _report_object(row.summary_json)
+    return ScanResultRow(
+        task_id=task_id,
+        schema_version=row.schema_version,
+        result_json=row.result_json,
+        summary_json=row.summary_json,
+        total_findings=row.total_findings,
+        blocking_findings=row.blocking_findings,
+        total_notices=row.total_notices,
+        total_skipped_files=row.total_skipped_files,
+        total_scan_errors=row.total_scan_errors,
+        total_files_scanned=row.total_files_scanned,
+        total_lines_scanned=row.total_lines_scanned,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _copy_assessment(
+    row: AssessmentResultRow, task_id: str, now: datetime, scan_version: str,
+) -> AssessmentResultRow:
+    timestamp = now.isoformat()
+    return AssessmentResultRow(
+        task_id=task_id,
+        schema_version=row.schema_version,
+        policy_version=row.policy_version,
+        assessment_scope=row.assessment_scope,
+        assessment_json=_copy_payload(
+            row.assessment_json, row.task_id, task_id, created_at=timestamp, updated_at=timestamp,
+        ),
+        score=row.score,
+        verdict=row.verdict,
+        source_scan_updated_at=scan_version,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _copy_repair(
+    row: RepairResultRow, task_id: str, now: datetime, scan_version: str, assessment_version: str,
+) -> RepairResultRow:
+    timestamp = now.isoformat()
+    return RepairResultRow(
+        task_id=task_id,
+        schema_version=row.schema_version,
+        policy_version=row.policy_version,
+        repair_scope=row.repair_scope,
+        repair_json=_copy_payload(
+            row.repair_json,
+            row.task_id,
+            task_id,
+            created_at=timestamp,
+            updated_at=timestamp,
+            source_scan_updated_at=scan_version,
+            source_assessment_updated_at=assessment_version,
+        ),
+        plan_status=row.plan_status,
+        total_repair_groups=row.total_repair_groups,
+        blocking_repair_groups=row.blocking_repair_groups,
+        source_scan_updated_at=scan_version,
+        source_assessment_updated_at=assessment_version,
+        source_assessment_policy_version=row.source_assessment_policy_version,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _copy_llm(
+    row: LlmAnalysisResultRow, task_id: str, now: datetime, scan_version: str,
+) -> LlmAnalysisResultRow:
+    return LlmAnalysisResultRow(
+        task_id=task_id,
+        schema_version=row.schema_version,
+        analysis_json=_copy_payload(row.analysis_json, row.task_id, task_id),
+        total_analyzed=row.total_analyzed,
+        total_fallback=row.total_fallback,
+        source=row.source,
+        source_scan_updated_at=scan_version,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _copy_quality(
+    row: QualityCheckResultRow, task_id: str, now: datetime, scan_version: str,
+) -> QualityCheckResultRow:
+    return QualityCheckResultRow(
+        task_id=task_id,
+        schema_version=row.schema_version,
+        overall_status=row.overall_status,
+        block_statuses_json=row.block_statuses_json,
+        quality_json=_copy_payload(
+            row.quality_json, row.task_id, task_id, generated_at=now.isoformat(),
+        ),
+        total_items=row.total_items,
+        manual_items=row.manual_items,
+        fixable_items=row.fixable_items,
+        source_scan_updated_at=scan_version,
+        created_at=now,
+        updated_at=now,
+    )
+
+
 async def copy_task_results(
-    session: AsyncSession, source_task_id: str, dest_task_id: str
+    session: AsyncSession, source_task_id: str, dest_task_id: str,
 ) -> bool:
-    """Copy desensitized result rows for dedup reuse."""
+    """Copy one consistent report chain, ready to publish under the new task."""
+    scan = await session.get(ScanResultRow, source_task_id)
+    assessment = await session.get(AssessmentResultRow, source_task_id)
+    repair = await session.get(RepairResultRow, source_task_id)
+    llm = await session.get(LlmAnalysisResultRow, source_task_id)
+    quality = await session.get(QualityCheckResultRow, source_task_id)
     now = _now()
-    copied = False
-    src_scan = await session.get(ScanResultRow, source_task_id)
-    if src_scan is not None:
-        session.add(
-            ScanResultRow(
-                task_id=dest_task_id,
-                schema_version=src_scan.schema_version,
-                result_json=src_scan.result_json,
-                summary_json=src_scan.summary_json,
-                total_findings=src_scan.total_findings,
-                blocking_findings=src_scan.blocking_findings,
-                total_notices=src_scan.total_notices,
-                total_skipped_files=src_scan.total_skipped_files,
-                total_scan_errors=src_scan.total_scan_errors,
-                total_files_scanned=src_scan.total_files_scanned,
-                total_lines_scanned=src_scan.total_lines_scanned,
-                created_at=_as_dt(now),
-                updated_at=_as_dt(now),
-            )
-        )
-        copied = True
-    src_assess = await session.get(AssessmentResultRow, source_task_id)
-    if src_assess is not None:
-        session.add(
-            AssessmentResultRow(
-                task_id=dest_task_id,
-                schema_version=src_assess.schema_version,
-                policy_version=src_assess.policy_version,
-                assessment_scope=src_assess.assessment_scope,
-                assessment_json=src_assess.assessment_json,
-                score=src_assess.score,
-                verdict=src_assess.verdict,
-                source_scan_updated_at=src_assess.source_scan_updated_at,
-                created_at=_as_dt(now),
-                updated_at=_as_dt(now),
-            )
-        )
-    src_repair = await session.get(RepairResultRow, source_task_id)
-    if src_repair is not None:
-        session.add(
-            RepairResultRow(
-                task_id=dest_task_id,
-                schema_version=src_repair.schema_version,
-                policy_version=src_repair.policy_version,
-                repair_scope=src_repair.repair_scope,
-                repair_json=src_repair.repair_json,
-                plan_status=src_repair.plan_status,
-                total_repair_groups=src_repair.total_repair_groups,
-                blocking_repair_groups=src_repair.blocking_repair_groups,
-                source_scan_updated_at=src_repair.source_scan_updated_at,
-                source_assessment_updated_at=src_repair.source_assessment_updated_at,
-                source_assessment_policy_version=src_repair.source_assessment_policy_version,
-                created_at=_as_dt(now),
-                updated_at=_as_dt(now),
-            )
-        )
-    src_llm = await session.get(LlmAnalysisResultRow, source_task_id)
-    if src_llm is not None:
-        session.add(
-            LlmAnalysisResultRow(
-                task_id=dest_task_id,
-                schema_version=src_llm.schema_version,
-                analysis_json=src_llm.analysis_json,
-                total_analyzed=src_llm.total_analyzed,
-                total_fallback=src_llm.total_fallback,
-                source=src_llm.source,
-                source_scan_updated_at=src_llm.source_scan_updated_at,
-                created_at=_as_dt(now),
-                updated_at=_as_dt(now),
-            )
-        )
-    src_quality = await session.get(QualityCheckResultRow, source_task_id)
-    if src_quality is not None:
-        session.add(
-            QualityCheckResultRow(
-                task_id=dest_task_id,
-                schema_version=src_quality.schema_version,
-                overall_status=src_quality.overall_status,
-                block_statuses_json=src_quality.block_statuses_json,
-                quality_json=_rebase_quality_json(
-                    src_quality.quality_json,
-                    dest_task_id,
-                    _as_dt(now).isoformat(),
-                ),
-                total_items=src_quality.total_items,
-                manual_items=src_quality.manual_items,
-                fixable_items=src_quality.fixable_items,
-                source_scan_updated_at=src_quality.source_scan_updated_at,
-                created_at=_as_dt(now),
-                updated_at=_as_dt(now),
-            )
-        )
-    await session.flush()
-    return copied
-
-
-def _rebase_quality_json(
-    raw: Any, task_id: str, generated_at: str
-) -> Any:
-    """Point a dedup-copied report at the destination task and generation time."""
+    timestamp = now.isoformat()
+    copies: list[ScanResultRow | AssessmentResultRow | RepairResultRow | LlmAnalysisResultRow | QualityCheckResultRow] = []
     try:
-        parsed = json.loads(raw) if isinstance(raw, str) else raw
-    except (json.JSONDecodeError, TypeError, ValueError):
-        return raw
-    if not isinstance(parsed, dict):
-        return raw
-    parsed = dict(parsed)
-    parsed["task_id"] = task_id
-    parsed["generated_at"] = generated_at
-    return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+        if scan is not None:
+            copies.append(_copy_scan(scan, dest_task_id, now))
+        if assessment is not None:
+            copies.append(_copy_assessment(
+                assessment, dest_task_id, now, timestamp if scan is not None else assessment.source_scan_updated_at,
+            ))
+        if repair is not None:
+            copies.append(_copy_repair(
+                repair,
+                dest_task_id,
+                now,
+                timestamp if scan is not None else repair.source_scan_updated_at,
+                timestamp if assessment is not None else repair.source_assessment_updated_at,
+            ))
+        if llm is not None:
+            copies.append(_copy_llm(llm, dest_task_id, now, timestamp if scan is not None else llm.source_scan_updated_at))
+        if quality is not None:
+            copies.append(_copy_quality(
+                quality, dest_task_id, now, timestamp if scan is not None else quality.source_scan_updated_at,
+            ))
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+    session.add_all(copies)
+    await session.flush()
+    return scan is not None

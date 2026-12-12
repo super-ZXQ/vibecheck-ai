@@ -282,7 +282,7 @@ class TestStoreTtl:
         )
         with llm_user_config._LOCK:
             llm_user_config._STORE["task-1"]["_created"] -= (
-                llm_user_config._USER_CONFIG_TTL_SECONDS + 60
+                llm_user_config.USER_CONFIG_TTL_SECONDS + 60
             )
         assert llm_user_config.get_user_config("task-1") is None
         assert llm_user_config.count_user_configs() == 0

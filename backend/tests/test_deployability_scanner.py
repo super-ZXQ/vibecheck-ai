@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from app.core.config import settings
 from app.scanner.base import DEPLOYABILITY_PRODUCTION_DIMENSION
 from app.scanner.sensitive import scan_directory
 from app.services.scan_result_service import serialize_scan_result
@@ -28,6 +29,46 @@ def _findings(tmp_path):
 
 def _rule_ids(tmp_path):
     return [finding.rule_id for finding in _findings(tmp_path)]
+
+
+def test_release_blockers_survive_the_findings_display_limit(tmp_path, monkeypatch):
+    _write_repo(tmp_path, {
+        "Dockerfile": 'CMD ["app"]\n',
+        "compose.yaml": "services: [\n",
+    })
+    monkeypatch.setattr(settings, "scan_max_persisted_findings_per_task", 1)
+
+    report = serialize_scan_result(scan_directory(tmp_path))
+    assessment = report["release_assessment"]
+
+    assert report["summary"]["findings_truncated"]
+    assert report["summary"]["blocking_findings"] == 0
+    assert assessment["status"] == "blocked"
+    assert assessment["blocker_count"] == 2
+    assert not assessment["blockers_truncated"]
+    assert [(issue["rule_id"], issue["file_path"]) for issue in assessment["blockers"]] == [
+        ("D006_DOCKER_MISSING_FROM", "Dockerfile"),
+        ("D010_INVALID_DEPLOYMENT_CONFIG", "compose.yaml"),
+    ]
+
+
+def test_binary_deployment_file_requires_coverage_review(tmp_path):
+    _write_repo(tmp_path, {"Procfile": "web: gunicorn app:wsgi\n"})
+    (tmp_path / "logo.png").write_bytes(b"\x00")
+    assessment = serialize_scan_result(scan_directory(tmp_path))["release_assessment"]
+    assert assessment["coverage_complete"]
+    assert assessment["status"] == "no_blockers_found"
+
+    (tmp_path / "Dockerfile").write_bytes("FROM python:3.12\n".encode("utf-16"))
+    assessment = serialize_scan_result(scan_directory(tmp_path))["release_assessment"]
+    assert not assessment["coverage_complete"]
+    assert assessment["status"] == "review_required"
+
+
+def test_compose_override_with_custom_tags_passes_syntax_check(tmp_path):
+    _write_repo(tmp_path, {"compose.override.yaml": "services:\n  app:\n    ports: !reset []\n"})
+
+    assert "D010_INVALID_DEPLOYMENT_CONFIG" not in _rule_ids(tmp_path)
 
 
 @pytest.mark.parametrize(

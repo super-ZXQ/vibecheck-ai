@@ -15,6 +15,7 @@ Mirrors the security guarantees of ``safe_extract`` (tarball):
 - All temp files cleaned up via try/finally on success or failure.
 """
 
+import errno
 import io
 import stat
 import threading
@@ -239,6 +240,8 @@ def _copy_member(
     except ExtractionError:
         raise
     except Exception as exc:
+        if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise
         raise ExtractionError(
             f"Cannot extract file: {name!r} ({type(exc).__name__})"
         ) from exc

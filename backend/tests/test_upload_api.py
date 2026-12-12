@@ -20,19 +20,27 @@ Coverage:
 14. Staged upload content is removed after processing
 """
 
+import errno
 import io
+import secrets
+import shutil
 import stat
 import zipfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import update
+from pydantic import SecretStr
+from sqlalchemy import delete, select, update
 
 from app.core.config import settings
 from app.db import database
-from app.db.models import TaskRow
+from app.db.models import TaskInputRow, TaskRow
 from app.db.session import session_scope
 from app.services import background_runner, llm_user_config, task_manager
+from app.services.cleanup_service import cleanup_stale_temp_files_async
+from app.services.task_input_service import load_task_credentials
 from app.services.upload_service import upload_source_dir
 from tests.conftest import make_normal_tarball
 
@@ -126,6 +134,84 @@ def make_project_zip() -> bytes:
 
 class TestUploadSuccess:
     """ZIP / tar.gz / folder uploads that run to completion."""
+
+    def test_staging_capacity_error_cleans_up_and_returns_retryable_status(self, client, monkeypatch):
+        from app.core.task_handoff import upload_root
+
+        def full_volume(_data, destination, **_kwargs):
+            destination.mkdir(parents=True)
+            raise OSError(errno.ENOSPC, "synthetic private path")
+
+        monkeypatch.setattr("app.services.upload_service.safe_extract_zip", full_volume)
+        response = client.post("/api/check/upload", files={"file": ("demo.zip", make_project_zip())})
+        assert response.status_code == 503
+        assert response.json()["detail"]["error_code"] == "TASK_HANDOFF_UNAVAILABLE"
+        assert "synthetic private path" not in response.text
+        assert not list(upload_root().iterdir())
+        assert task_manager.get_pending_count() == 0
+
+    @pytest.mark.asyncio
+    async def test_lost_staged_upload_fails_without_retry(self, client, monkeypatch):
+        monkeypatch.setattr(settings, "max_task_attempts", 3)
+        response = client.post("/api/check/upload", files={"file": ("demo.zip", make_project_zip())})
+        assert response.status_code == 202
+        task_id = response.json()["task_id"]
+        shutil.rmtree(upload_source_dir(task_id))
+
+        claimed = await task_manager.claim_next_pending_async("lost-upload-worker")
+        assert claimed is not None and claimed.id == task_id
+        await background_runner._process_task(task_id, claimed.worker_id)
+        task = await task_manager.get_task_async(task_id)
+        assert task is not None and task.status == "failed"
+        assert task.error_code == "UPLOAD_INPUT_EXPIRED"
+        assert task.attempt_count == 1 and task.next_attempt_at is None
+
+    @pytest.mark.asyncio
+    async def test_uploaded_source_defect_has_persisted_evidence_and_repair_status(self, client):
+        archive = make_zip([
+            ("demo/check.py", b'def check(order):\n    assert (order > 0, "Expected positive value")\n')
+        ])
+        response = client.post(
+            "/api/check/upload", files={"file": ("demo.zip", archive, "application/zip")}, data={"mode": "archive"},
+        )
+        assert response.status_code == 202
+        task_id = response.json()["task_id"]
+        await background_runner._process_task(task_id)
+
+        report = client.get(f"/api/check/{task_id}/quality-report")
+        assert report.status_code == 200
+        block = report.json()["blocks"]["source_quality"]
+        item, = block["items"]
+        assert item["rule_id"] == "PY_ASSERT_TUPLE"
+        assert item["item_id"] in block["fixable_item_ids"]
+        assert item["evidence"][0]["file_path"] == "demo/check.py"
+        assert item["evidence"][0]["line_start"] == 2
+
+    @pytest.mark.asyncio
+    async def test_release_gate_for_fixed_dockerfile(self, client):
+        command = b'USER 10001\nCMD ["node", "index.js"]\n'
+        for dockerfile, expected_status in (
+            (command, "blocked"),
+            (b"FROM node:22.16.0\n" + command, "no_blockers_found"),
+        ):
+            archive = make_zip([("demo/Dockerfile", dockerfile)])
+            response = client.post(
+                "/api/check/upload",
+                files={"file": ("demo.zip", archive, "application/zip")},
+                data={"mode": "archive"},
+            )
+            assert response.status_code == 202
+
+            task_id = response.json()["task_id"]
+            await background_runner._process_task(task_id)
+            assert client.get(f"/api/check/{task_id}").json()["security_score"] == 100
+
+            result = client.get(f"/api/check/{task_id}/result")
+            assert result.status_code == 200
+            assessment = result.json()["release_assessment"]
+            assert assessment["status"] == expected_status
+            expected_rules = ["D006_DOCKER_MISSING_FROM"] if expected_status == "blocked" else []
+            assert [issue["rule_id"] for issue in assessment["blockers"]] == expected_rules
 
     @pytest.mark.asyncio
     async def test_zip_upload_completes_full_pipeline(self, client, test_db):
@@ -453,3 +539,173 @@ def test_folder_multipart_limit_matches_project_limit(client, count, expected):
     assert response.status_code == expected
     if expected == 413:
         assert response.json()["detail"]["error_code"] == "UPLOAD_TOO_LARGE"
+
+
+@pytest.fixture
+def durable_handoff(monkeypatch):
+    monkeypatch.setattr(settings, "task_handoff_key", SecretStr(secrets.token_hex(32)))
+
+
+async def _stored_task_inputs(task_id: str) -> list[TaskInputRow]:
+    async with session_scope() as session:
+        return list(await session.scalars(
+            select(TaskInputRow).where(TaskInputRow.task_id == task_id).order_by(TaskInputRow.position)
+        ))
+
+
+@pytest.mark.usefixtures("durable_handoff")
+class TestDurableUpload:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["archive", "folder"])
+    async def test_disjoint_worker_restores_and_retries_the_same_upload(
+        self, client, monkeypatch, tmp_path, mode,
+    ):
+        monkeypatch.setattr(settings, "max_task_attempts", 2)
+        source = b'def verify(x):\n    assert (x > 0, "positive amount")\n'
+        asset = b"test payload block" * 140_000 + b"end of asset"
+        entries = [("demo/check.py", source), ("demo/data.bin", asset), ("demo/empty.txt", b"")]
+        if mode == "archive":
+            files = {"file": ("demo.zip", make_zip(entries, compress=False))}
+        else:
+            files = [("file", (name, data)) for name, data in entries]
+        headers = {"X-LLM-API-KEY": "synthetic-credential", "X-Submitter-Key": "durable-upload-owner"}
+        response = client.post("/api/check/upload", files=files, data={"mode": mode}, headers=headers)
+        assert response.status_code == 202, response.json()
+        task_id = response.json()["task_id"]
+        assert not upload_source_dir(task_id).exists()
+        stored = await _stored_task_inputs(task_id)
+        assert len(stored) > 8
+        for part in stored:
+            assert b"synthetic-credential" not in part.ciphertext
+            assert b"positive amount" not in part.ciphertext
+            assert b"demo/data.bin" not in part.ciphertext
+
+        worker_root = tmp_path / "worker-scratch"
+        monkeypatch.setattr(settings, "tmp_dir", str(worker_root))
+        assert await load_task_credentials(task_id) == {
+            "api_key": "synthetic-credential", "base_url": "", "model": "",
+        }
+
+        def interrupted(root):
+            assert (root / "demo/data.bin").read_bytes() == asset
+            assert (root / "demo/empty.txt").read_bytes() == b""
+            raise TimeoutError("synthetic scan timeout")
+
+        with monkeypatch.context() as scoped_patch:
+            scoped_patch.setattr(background_runner, "scan_directory", interrupted)
+            first = await task_manager.claim_next_pending_async("restart-fixture")
+            assert first.id == task_id
+            await background_runner._process_task(task_id, first.worker_id)
+
+        pending = await task_manager.get_task_async(task_id)
+        assert pending.status == "pending" and pending.error_code == "SCAN_TIMEOUT"
+        assert {row.ciphertext for row in await _stored_task_inputs(task_id)} == {row.ciphertext for row in stored}
+        assert not list(worker_root.iterdir())
+        async with session_scope() as session:
+            await session.execute(update(TaskRow).where(TaskRow.id == task_id).values(next_attempt_at=None))
+
+        second = await task_manager.claim_next_pending_async("fresh-worker-fixture")
+        assert second.id == task_id and second.attempt_count == 2
+        await background_runner._process_task(task_id, second.worker_id)
+        done = await task_manager.get_task_async(task_id)
+        assert done.status == "completed"
+        assert done.file_count == len(entries) and done.total_size == len(source) + len(asset)
+        status = client.get(f"/api/check/{task_id}", headers=headers).json()
+        assert (status["file_count"], status["total_size"], status["top_level_dir"]) == (len(entries), done.total_size, "demo")
+        report = client.get(f"/api/check/{task_id}/quality-report", headers=headers)
+        assert report.status_code == 200
+        items = report.json()["blocks"]["source_quality"]["items"]
+        assert [(item["rule_id"], item["evidence"][0]["line_start"]) for item in items] == [("PY_ASSERT_TUPLE", 2)]
+        assert not await _stored_task_inputs(task_id)
+        assert not list(worker_root.iterdir())
+
+    @pytest.mark.asyncio
+    async def test_queue_rejection_rolls_back_staged_database_parts(self, client, monkeypatch):
+        observed_parts = []
+
+        async def queue_filled(session, *args, **kwargs):
+            rows = await session.scalars(select(TaskInputRow.position))
+            observed_parts.extend(rows)
+            raise task_manager.QueueCapacityError("simulated concurrent admission")
+
+        monkeypatch.setattr(task_manager.task_repo, "admit_upload_task", queue_filled)
+        response = client.post("/api/check/upload", files={"file": ("demo.zip", make_project_zip())})
+        assert response.status_code == 429
+        assert len(observed_parts) > 1
+        async with session_scope() as session:
+            assert not list(await session.scalars(select(TaskInputRow.position)))
+        assert not list(Path(settings.tmp_dir).iterdir())
+
+    @pytest.mark.asyncio
+    async def test_expired_credentials_and_cancel_remove_only_owned_input(self, client):
+        response = client.post(
+            "/api/check/upload",
+            files={"file": ("demo.zip", make_project_zip())},
+            headers={"X-LLM-API-KEY": "synthetic-credential"},
+        )
+        task_id = response.json()["task_id"]
+        async with session_scope() as session:
+            await session.execute(
+                update(TaskInputRow)
+                .where(TaskInputRow.task_id == task_id, TaskInputRow.expires_at.is_not(None))
+                .values(expires_at=datetime.now(timezone.utc) - timedelta(seconds=1))
+            )
+        assert await load_task_credentials(task_id) is None
+        await cleanup_stale_temp_files_async()
+        inputs = await _stored_task_inputs(task_id)
+        assert inputs and all(row.kind == "upload" for row in inputs)
+        assert client.post(f"/api/check/{task_id}/cancel").json()["cancelled"] is True
+        assert not await _stored_task_inputs(task_id)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("damage", ["truncated", "corrupted"])
+    async def test_unreadable_upload_is_never_scanned(
+        self, client, monkeypatch, damage,
+    ):
+        monkeypatch.setattr(settings, "max_task_attempts", 1)
+        response = client.post("/api/check/upload", files={"file": ("demo.zip", make_project_zip())})
+        task_id = response.json()["task_id"]
+        part = (await _stored_task_inputs(task_id))[-1]
+        match = (TaskInputRow.task_id == task_id, TaskInputRow.position == part.position)
+        async with session_scope() as session:
+            if damage == "truncated":
+                await session.execute(delete(TaskInputRow).where(*match))
+            else:
+                changed = part.ciphertext[:-1] + bytes([part.ciphertext[-1] ^ 1])
+                await session.execute(update(TaskInputRow).where(*match).values(ciphertext=changed))
+
+        def unexpected_scan(_root):
+            pytest.fail("A partial or unauthenticated input reached the scanner")
+
+        monkeypatch.setattr(background_runner, "scan_directory", unexpected_scan)
+        claim = await task_manager.claim_next_pending_async("storage-failure-fixture")
+        await background_runner._process_task(task_id, claim.worker_id)
+        task = await task_manager.get_task_async(task_id)
+        assert task.status == "failed" and task.error_code == "TASK_HANDOFF_UNAVAILABLE"
+        assert not await _stored_task_inputs(task_id)
+        assert not list(Path(settings.tmp_dir).iterdir())
+
+    @pytest.mark.asyncio
+    async def test_worker_key_mismatch_preserves_pending_task_and_attempt_budget(self, client, monkeypatch):
+        from app import worker
+
+        response = client.post("/api/check/upload", files={"file": ("demo.zip", make_project_zip())})
+        task_id = response.json()["task_id"]
+        stored = await _stored_task_inputs(task_id)
+        with monkeypatch.context() as wrong_worker:
+            wrong_worker.setattr(settings, "task_handoff_key", SecretStr(secrets.token_hex(32)))
+            wrong_worker.setattr(worker, "dispatcher_running", lambda: True)
+            readiness = await worker.ready()
+            assert readiness.status_code == 503 and b"key_mismatch" in readiness.body
+            assert await task_manager.claim_next_pending_async("wrong-key-fixture") is None
+            pending = await task_manager.get_task_async(task_id)
+            assert pending.status == "pending" and pending.attempt_count == 0
+            assert [row.ciphertext for row in await _stored_task_inputs(task_id)] == [row.ciphertext for row in stored]
+
+        assert not await task_manager.has_incompatible_task_inputs_async()
+        claim = await task_manager.claim_next_pending_async("correct-key-fixture")
+        assert claim is not None and claim.id == task_id
+        await background_runner._process_task(task_id, claim.worker_id)
+        completed = await task_manager.get_task_async(task_id)
+        assert completed.status == "completed" and completed.attempt_count == 1
+        assert not await _stored_task_inputs(task_id)

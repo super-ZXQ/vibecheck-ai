@@ -1,33 +1,26 @@
-"""In-memory per-task LLM configuration store.
-
-SECURITY:
-- Stores the caller-supplied LLM credentials (API key, base URL, model)
-  ONLY in process memory. NEVER persisted to PostgreSQL, disk, or logs.
-- Entries are bound to a task_id, cleaned up when the task finishes, and
-  pruned by a hard TTL as a safety net for tasks that never complete.
-- A process restart clears everything; no sensitive data survives.
-- The API key is never logged, never returned to any caller, and never
-  written to any response.
-
-THREADING:
-- FastAPI handlers (event loop) and the background runner (worker thread)
-  access this store concurrently. All operations go through one lock.
-"""
+"""Temporary per-task credentials in process memory or a private tmpfs."""
 
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
+import os
 import re
 import socket
+import tempfile
 import threading
 import time
+import uuid
+from pathlib import Path
 from urllib.parse import urlsplit
+
+from app.core.task_handoff import credential_root
 
 logger = logging.getLogger(__name__)
 
 # Safety net: drop entries older than this even if the task never finishes.
-_USER_CONFIG_TTL_SECONDS = 4 * 3600
+USER_CONFIG_TTL_SECONDS = 4 * 3600
 
 # --- Validation limits ---
 _MAX_API_KEY_CHARS = 1000
@@ -54,13 +47,70 @@ _LOCK = threading.Lock()
 _STORE: dict[str, dict] = {}
 
 
+class TaskCredentialError(Exception):
+    """Temporary credentials could not be staged for the worker."""
+
+
+def _credential_file(root: Path, task_id: str) -> Path:
+    return root / f"{uuid.UUID(task_id)}.json"
+
+
+def _write_shared_config(root: Path, task_id: str, config: dict[str, str]) -> None:
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".credential-", dir=root, delete=False) as stream:
+            staged = Path(stream.name)
+            json.dump(config, stream, ensure_ascii=False)
+        staged.replace(_credential_file(root, task_id))
+    except (OSError, ValueError):
+        raise TaskCredentialError("temporary credentials could not be staged") from None
+    finally:
+        if staged is not None:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove temporary credential staging file")
+
+
+def _read_shared_config(path: Path) -> dict[str, str] | None:
+    try:
+        with path.open("rb") as stream:
+            if time.time() - os.fstat(stream.fileno()).st_mtime > USER_CONFIG_TTL_SECONDS:
+                return None
+            value = json.loads(stream.read(16_384))
+        fields = ("api_key", "base_url", "model")
+        if isinstance(value, dict) and all(isinstance(value.get(field), str) for field in fields):
+            return {field: value[field] for field in fields}
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def prune_shared_credentials() -> int:
+    """Expire shared entries and count live task configurations."""
+    root = credential_root()
+    if root is None:
+        return 0
+    live = 0
+    for pattern in ("*.json", ".credential-*"):
+        for path in root.glob(pattern):
+            try:
+                if time.time() - path.lstat().st_mtime > USER_CONFIG_TTL_SECONDS:
+                    path.unlink()
+                elif pattern == "*.json":
+                    live += 1
+            except OSError:
+                continue
+    return live
+
+
 def _prune_locked() -> None:
     """Drop expired entries. Caller MUST hold _LOCK."""
     now = time.monotonic()
     expired = [
         task_id
         for task_id, cfg in _STORE.items()
-        if now - cfg["_created"] > _USER_CONFIG_TTL_SECONDS
+        if now - cfg["_created"] > USER_CONFIG_TTL_SECONDS
     ]
     for task_id in expired:
         del _STORE[task_id]
@@ -125,43 +175,47 @@ def resolve_public_addresses(raw: str) -> tuple[str, ...]:
     return tuple(addresses)
 
 
+def validate_user_config(
+    task_id: str,
+    api_key: str | None,
+    base_url: str | None,
+    model: str | None,
+) -> dict[str, str] | None:
+    """Normalize the headers and accept only the fields allowed for tasks."""
+    api_key = (api_key or "").strip()
+    base_url = (base_url or "").strip()
+    model = (model or "").strip()
+
+    if not (api_key or base_url or model):
+        return None
+    if len(api_key) > _MAX_API_KEY_CHARS or len(model) > _MAX_MODEL_CHARS:
+        logger.warning("User LLM config rejected for task %s", task_id)
+        return None
+    if base_url and not _valid_base_url(base_url):
+        logger.warning("User LLM base URL rejected for task %s", task_id)
+        return None
+
+    return {"api_key": api_key, "base_url": base_url, "model": model}
+
+
 def store_user_config(
     task_id: str,
     api_key: str | None,
     base_url: str | None,
     model: str | None,
 ) -> bool:
-    """Bind a caller-supplied LLM config to a task.
-
-    Only stores entries that are both non-empty AND pass validation.
-    A fully invalid config is ignored (the task falls back to the
-    server-side settings, never fails).
-
-    Return whether a complete override was stored. Partial entries can be
-    looked up by existing callers and never override the server settings.
-    """
-    api_key = (api_key or "").strip()
-    base_url = (base_url or "").strip()
-    model = (model or "").strip()
-
-    if not (api_key or base_url or model):
+    """Stage a local override and return whether all its fields are present."""
+    config = validate_user_config(task_id, api_key, base_url, model)
+    if config is None:
         return False
-    if len(api_key) > _MAX_API_KEY_CHARS or len(model) > _MAX_MODEL_CHARS:
-        logger.warning("User LLM config rejected for task %s", task_id)
-        return False
-    if base_url and not _valid_base_url(base_url):
-        logger.warning("User LLM base URL rejected for task %s", task_id)
-        return False
-
-    with _LOCK:
-        _prune_locked()
-        _STORE[task_id] = {
-            "api_key": api_key,
-            "base_url": base_url,
-            "model": model,
-            "_created": time.monotonic(),
-        }
-    return bool(api_key and base_url and model)
+    root = credential_root()
+    if root is not None:
+        _write_shared_config(root, task_id, config)
+    else:
+        with _LOCK:
+            _prune_locked()
+            _STORE[task_id] = {**config, "_created": time.monotonic()}
+    return all(config.values())
 
 
 def get_user_config(task_id: str) -> dict | None:
@@ -169,6 +223,12 @@ def get_user_config(task_id: str) -> dict | None:
 
     Returns a copy with the private "_created" key removed. Never raises.
     """
+    root = credential_root()
+    if root is not None:
+        try:
+            return _read_shared_config(_credential_file(root, task_id))
+        except ValueError:
+            return None
     with _LOCK:
         _prune_locked()
         entry = _STORE.get(task_id)
@@ -187,6 +247,15 @@ def pop_user_config(task_id: str) -> dict | None:
     Called by the background runner when a task finishes (success or
     failure) so credentials never outlive the task.
     """
+    root = credential_root()
+    if root is not None:
+        try:
+            path = _credential_file(root, task_id)
+            config = _read_shared_config(path)
+            path.unlink(missing_ok=True)
+            return config
+        except (OSError, ValueError):
+            return None
     with _LOCK:
         _prune_locked()
         entry = _STORE.pop(task_id, None)
@@ -206,7 +275,9 @@ def clear_user_configs() -> None:
 
 
 def count_user_configs() -> int:
-    """Number of live entries — for testing only."""
+    """Number of live entries across the configured store."""
+    if credential_root() is not None:
+        return prune_shared_credentials()
     with _LOCK:
         _prune_locked()
         return len(_STORE)

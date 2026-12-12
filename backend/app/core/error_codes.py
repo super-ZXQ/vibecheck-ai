@@ -31,6 +31,8 @@ REPAIR_PLAN_TIMEOUT = "REPAIR_PLAN_TIMEOUT"
 # --- Upload errors ---
 UPLOAD_TOO_LARGE = "UPLOAD_TOO_LARGE"
 INVALID_UPLOAD = "INVALID_UPLOAD"
+UPLOAD_INPUT_EXPIRED = "UPLOAD_INPUT_EXPIRED"
+TASK_HANDOFF_UNAVAILABLE = "TASK_HANDOFF_UNAVAILABLE"
 
 # --- Task ownership ---
 INVALID_SUBMITTER_KEY = "INVALID_SUBMITTER_KEY"
@@ -78,6 +80,7 @@ QUALITY_REPORT_INTERNAL_ERROR = "QUALITY_REPORT_INTERNAL_ERROR"
 
 # --- Service lifecycle ---
 SERVICE_RESTARTED = "SERVICE_RESTARTED"
+DATABASE_UNAVAILABLE = "DATABASE_UNAVAILABLE"
 
 # --- Task lifecycle (production-like execution) ---
 TASK_CANCELLED = "TASK_CANCELLED"
@@ -109,6 +112,8 @@ _ERROR_MESSAGES = {
     REPAIR_PLAN_TIMEOUT: "修复计划生成阶段超时，已中止。",
     UPLOAD_TOO_LARGE: "上传内容超过大小限制（压缩包 50MB / 解压总量 200MB / 单文件 25MB / 文件数 2000），已拒绝。",
     INVALID_UPLOAD: "上传文件格式无效或包含不安全内容，请选择有效的压缩包或文件夹。",
+    UPLOAD_INPUT_EXPIRED: "本次上传的临时文件已失效，请重新上传项目。",
+    TASK_HANDOFF_UNAVAILABLE: "任务临时存储暂不可用，请稍后重试。",
     INVALID_SUBMITTER_KEY: "提交者标识格式无效，需为 16-64 位字母、数字、下划线或短横线。",
     QUEUE_FULL: "检测队列已满，请稍后重试。",
     RATE_LIMITED: "提交过于频繁，请稍后重试。",
@@ -136,6 +141,7 @@ _ERROR_MESSAGES = {
     QUALITY_REPORT_NOT_AVAILABLE: "质量检查报告不可用（任务在质量检查阶段上线前完成，或未生成报告）。",
     QUALITY_REPORT_INTERNAL_ERROR: "质量检查报告读取过程中发生内部错误，请稍后重试。",
     SERVICE_RESTARTED: "服务在任务执行期间重启，请重新提交检测。",
+    DATABASE_UNAVAILABLE: "数据库暂不可用，请稍后重试。",
     TASK_CANCELLED: "任务已取消。",
     DEAD_TASK: "任务多次失败后已终止，不再自动重试。",
     MAX_ATTEMPTS_EXCEEDED: "任务达到最大尝试次数，已终止。",

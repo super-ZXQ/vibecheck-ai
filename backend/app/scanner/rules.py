@@ -27,7 +27,14 @@ Import structure (no circular imports):
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import ClassVar
+
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.serialization import (
+    load_pem_private_key,
+    load_ssh_private_key,
+)
 
 from app.core.config import settings
 from app.core.security.desensitize import (
@@ -662,29 +669,15 @@ class GoogleAPIKeyRule(Rule):
 # --- R005: Private Key (BEGIN/END pairing) ---
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class _KeyStart:
+    marker: str
+    line: int
+    column: int
+
+
 class PrivateKeyRule(Rule):
-    """Detect private key blocks using explicit BEGIN/END header pairs.
-
-    Covers: RSA, EC, OPENSSH, PKCS8 (PRIVATE KEY), DSA, PGP PRIVATE KEY BLOCK.
-
-    Uses a single-pass O(n) state machine — no nested loops. Walks through
-    all lines exactly once, tracking at most one pending BEGIN at a time.
-
-    Pending semantics (revised):
-    - While a BEGIN is pending (no matching END found yet), the scanner
-      ONLY looks for the matching END header. Any new BEGIN headers that
-      appear before the END are IGNORED — they do NOT replace the
-      pending BEGIN and do NOT produce Findings.
-    - This means ``BEGIN / BEGIN / END`` produces ONE Finding spanning
-      from the FIRST BEGIN (line 1) to the END (line 3).
-    - At file end, if a pending BEGIN remains, at most ONE incomplete
-      Finding is emitted.
-    - Consecutive COMPLETE keys (BEGIN + END pairs) still produce
-      separate Findings.
-
-    - snippet_masked is ALWAYS <PRIVATE_KEY_REDACTED>, never the key content.
-    - 10000 consecutive BEGINs: O(n), at most 1 incomplete Finding.
-    """
+    """Detect key material and keep uncertain candidates available for review."""
 
     rule_id = "R005_PRIVATE_KEY"
     rule_name = "Private Key"
@@ -693,141 +686,116 @@ class PrivateKeyRule(Rule):
     is_blocking = True
     finding_type = FindingType.CONTENT
 
-    # Explicit BEGIN/END pairing table
     _KEY_PAIRS: ClassVar[dict[str, str]] = {
-        "-----BEGIN RSA PRIVATE KEY-----": "-----END RSA PRIVATE KEY-----",
-        "-----BEGIN EC PRIVATE KEY-----": "-----END EC PRIVATE KEY-----",
-        "-----BEGIN OPENSSH PRIVATE KEY-----": "-----END OPENSSH PRIVATE KEY-----",
-        "-----BEGIN PRIVATE KEY-----": "-----END PRIVATE KEY-----",  # PKCS8
-        "-----BEGIN DSA PRIVATE KEY-----": "-----END DSA PRIVATE KEY-----",
-        "-----BEGIN PGP PRIVATE KEY BLOCK-----": "-----END PGP PRIVATE KEY BLOCK-----",
+        f"-----BEGIN {name}-----": f"-----END {name}-----"
+        for name in (
+            "RSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+            "DSA PRIVATE KEY",
+            "PGP PRIVATE KEY BLOCK",
+        )
     }
+    _MARKERS = re.compile("|".join(re.escape(value) for pair in _KEY_PAIRS.items() for value in pair))
+    _MAX_KEY_CHARS = 24 * 1024
+    _OPENSSH_MARKER = "-----BEGIN OPENSSH PRIVATE KEY-----"
+
+    @classmethod
+    def _verified(cls, body: str, marker: str, end_marker: str) -> bool:
+        if len(body) > cls._MAX_KEY_CHARS:
+            return False
+        normalized = body.replace(r"\r\n", "\n").replace(r"\n", "\n").strip()
+        envelope = f"{marker}\n{normalized}\n{end_marker}\n"
+        try:
+            encoded = envelope.encode("ascii")
+            # Only inspect the encoded key structure. The scanner never uses
+            # the loaded key for a cryptographic operation.
+            if marker == cls._OPENSSH_MARKER:
+                load_ssh_private_key(encoded, None, unsafe_skip_rsa_key_validation=True)
+            else:
+                load_pem_private_key(encoded, None, unsafe_skip_rsa_key_validation=True)
+        except (TypeError, ValueError, UnsupportedAlgorithm):
+            return False
+        return True
+
+    def _finding(
+        self, file_path: str, start: _KeyStart, end_line: int, verified: bool, *, incomplete: bool = False
+    ) -> Finding:
+        description = "Private key structure verified"
+        if incomplete:
+            description = "Incomplete private key marker requires review"
+        elif not verified:
+            description = "Private key material could not be verified"
+        return Finding(
+            rule_id=self.rule_id,
+            rule_name=self.rule_name,
+            severity=self.severity if verified else Severity.LOW,
+            confidence=self.confidence if verified else Confidence.LOW,
+            file_path=file_path,
+            line_start=start.line + 1,
+            line_end=end_line + 1,
+            column_start=start.column,
+            column_end=start.column + len(start.marker),
+            snippet_masked="<PRIVATE_KEY_REDACTED>",
+            is_blocking=verified,
+            finding_type=self.finding_type,
+            description=description,
+            category="private_key",
+            secret_type="private_key",
+            message=description,
+            repair_template_key="rotate_private_key" if verified else "review_private_key",
+        )
 
     def scan_content(self, file_path: str, lines: list[str]) -> list[Finding]:
-        """Single-pass O(n) scan using a state machine.
-
-        While a BEGIN is pending, ONLY the matching END is searched for.
-        New BEGIN headers encountered before the END are IGNORED — they
-        do not replace the pending BEGIN. This keeps the FIRST BEGIN's
-        line number as the block start, so ``BEGIN / BEGIN / END``
-        yields line_start=1, line_end=3.
-        """
         findings: list[Finding] = []
-        limit = settings.scan_max_findings_per_rule_per_file
-        # pending holds info about an unclosed BEGIN: (header, end_header,
-        # begin_line_1based, col_start, col_end)
-        pending: tuple[str, str, int, int, int] | None = None
+        review: list[Finding] = []
+        limit = max(1, settings.scan_max_findings_per_rule_per_file)
+        pending: _KeyStart | None = None
+        earlier: _KeyStart | None = None
 
-        for i, line in enumerate(lines):
-            # --- If we have a pending BEGIN, ONLY look for the matching END ---
-            if pending is not None:
-                pending_begin, end_header, begin_line, col_s, col_e = pending
-                if end_header in line:
-                    # Found matching END — emit complete finding.
-                    if len(findings) >= limit:
-                        return findings
-                    key_type = pending_begin.strip("-").strip()
-                    findings.append(Finding(
-                        rule_id=self.rule_id,
-                        rule_name=self.rule_name,
-                        severity=self.severity,
-                        confidence=self.confidence,
-                        file_path=file_path,
-                        line_start=begin_line,
-                        line_end=i + 1,
-                        column_start=col_s,
-                        column_end=col_e,
-                        snippet_masked="<PRIVATE_KEY_REDACTED>",
-                        is_blocking=self.is_blocking,
-                        finding_type=self.finding_type,
-                        description=f"Private key block detected ({key_type})",
-                        category="private_key",
-                        secret_type="private_key",
-                        message="Private key block detected",
-                        repair_template_key="rotate_private_key",
-                    ))
-                    pending = None
-                # While pending, IGNORE any new BEGIN headers on this line.
-                # Only the matching END can close the block.
-                continue
+        for line_idx, line in enumerate(lines):
+            for match in self._MARKERS.finditer(line):
+                marker = match.group()
+                if marker in self._KEY_PAIRS:
+                    # A stray header should not hide a later, complete key.
+                    # Consecutive unclosed headers produce a single review.
+                    if earlier is None and pending is not None:
+                        earlier = pending
+                    pending = _KeyStart(marker, line_idx, match.start())
+                    continue
+                if pending is None or self._KEY_PAIRS[pending.marker] != marker:
+                    continue
 
-            # --- No pending BEGIN: check for a BEGIN header on this line ---
-            begin_header: str | None = None
-            begin_pos = -1
-            end_header_matched: str | None = None
-            for bh, eh in self._KEY_PAIRS.items():
-                pos = line.find(bh)
-                if pos != -1:
-                    begin_header = bh
-                    begin_pos = pos
-                    end_header_matched = eh
-                    break
-
-            if begin_header is None:
-                continue
-
-            # Check if END is on the same line (after BEGIN)
-            if end_header_matched is not None:
-                end_pos = line.find(end_header_matched, begin_pos + len(begin_header))
-                if end_pos != -1:
-                    # Complete on same line
-                    if len(findings) >= limit:
-                        return findings
-                    key_type = begin_header.strip("-").strip()
-                    findings.append(Finding(
-                        rule_id=self.rule_id,
-                        rule_name=self.rule_name,
-                        severity=self.severity,
-                        confidence=self.confidence,
-                        file_path=file_path,
-                        line_start=i + 1,
-                        line_end=i + 1,
-                        column_start=begin_pos,
-                        column_end=begin_pos + len(begin_header),
-                        snippet_masked="<PRIVATE_KEY_REDACTED>",
-                        is_blocking=self.is_blocking,
-                        finding_type=self.finding_type,
-                        description=f"Private key block detected ({key_type})",
-                        category="private_key",
-                        secret_type="private_key",
-                        message="Private key block detected",
-                        repair_template_key="rotate_private_key",
-                    ))
+                body_start = pending.column + len(pending.marker)
+                if pending.line == line_idx:
+                    body = line[body_start:match.start()]
                 else:
-                    # Set as pending — END not found yet
-                    pending = (
-                        begin_header, end_header_matched,
-                        i + 1, begin_pos, begin_pos + len(begin_header),
-                    )
+                    body = "\n".join((
+                        lines[pending.line][body_start:],
+                        *lines[pending.line + 1:line_idx],
+                        line[:match.start()],
+                    ))
+                if any(char.isalnum() for char in body) or earlier is not None:
+                    verified = self._verified(body, pending.marker, marker)
+                    if verified:
+                        findings.append(self._finding(file_path, pending, line_idx, True))
+                        if len(findings) >= limit:
+                            return findings
+                    elif len(review) < limit:
+                        review.append(self._finding(file_path, earlier or pending, line_idx, False))
+                pending = earlier = None
 
-        # --- End of file: emit at most ONE incomplete finding for unclosed BEGIN ---
-        if pending is not None:
-            old_header, _, old_line, old_cs, old_ce = pending
-            old_type = old_header.strip("-").strip()
-            findings.append(Finding(
-                rule_id=self.rule_id,
-                rule_name=self.rule_name,
-                severity=self.severity,
-                confidence=self.confidence,
-                file_path=file_path,
-                line_start=old_line,
-                line_end=old_line,
-                column_start=old_cs,
-                column_end=old_ce,
-                snippet_masked="<PRIVATE_KEY_REDACTED>",
-                is_blocking=self.is_blocking,
-                finding_type=self.finding_type,
-                description=(
-                    f"Incomplete private key block -- BEGIN header found "
-                    f"without matching END ({old_type})"
-                ),
-                category="private_key",
-                secret_type="private_key",
-                message="Private key block detected",
-                repair_template_key="rotate_private_key",
+        unfinished = earlier or pending
+        if unfinished is not None and len(review) < limit:
+            review.append(self._finding(
+                file_path, unfinished, unfinished.line, False, incomplete=True
             ))
-
-        return findings
+        return sorted(
+            [*findings, *review[:limit - len(findings)]],
+            key=lambda finding: (finding.line_start or 0, finding.column_start or 0),
+        )
 
 
 # ---------------------------------------------------------------------------

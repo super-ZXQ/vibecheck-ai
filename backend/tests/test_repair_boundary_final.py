@@ -14,10 +14,12 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core.config import settings
 from app.core.error_codes import REPAIR_PLAN_INTERNAL_ERROR
 from app.db import database
 from app.db.database import _get_connection
 from app.services import background_runner
+from app.services.repair_content import _generate_agent_prompt, _sanitize_file_path
 from app.services.repair_policy import (
     ACTION_MANUAL_REVIEW_REQUIRED,
     ACTION_RERUN_SECURITY_SCAN,
@@ -32,12 +34,12 @@ from app.services.repair_service import (
     RepairPlanInternalError,
     RepairPlanSerializationError,
     RepairPlanTooLargeError,
-    _generate_agent_prompt,
-    _sanitize_file_path,
-    _validate_persisted_repair_plan,
-    _validate_repair_snapshot_semantics,
     get_repair_result,
     serialize_repair_plan,
+)
+from app.services.repair_snapshot import (
+    _validate_persisted_repair_plan,
+    _validate_repair_snapshot_semantics,
 )
 from app.services.task_manager import create_task, mark_completed
 
@@ -397,6 +399,59 @@ class TestRepairGroupTypeValidation:
         assert "KeyError" not in msg
         assert "has no attribute" not in msg
         assert "object is not" not in msg
+
+
+@pytest.mark.parametrize("saved_summary", ["fixed", "header", "full"])
+def test_saved_plan_survives_prompt_budget_change(client, monkeypatch, saved_summary):
+    task_id = _make_task()
+    fixed_length = len(_compute_fixed_content("complete"))
+    write_limit = {
+        "fixed": fixed_length,
+        "header": fixed_length + len("\n\n## 修复动作摘要\n\n") + 1,
+        "full": 65_536,
+    }[saved_summary]
+    monkeypatch.setattr(settings, "repair_max_agent_prompt_chars", write_limit)
+    saved = _make_valid_safe_plan(task_id)
+    _insert_raw_repair_row(task_id, json.dumps(saved, ensure_ascii=False))
+
+    monkeypatch.setattr(settings, "repair_max_agent_prompt_chars", fixed_length if saved_summary == "full" else 65_536)
+    assert get_repair_result(task_id) == saved
+    response = client.get(f"/api/check/{task_id}/repair-plan")
+    assert response.status_code == 200
+    assert response.json()["agent_prompt"] == saved["agent_prompt"]
+
+
+def test_version_drift_in_database_row_is_detected(client):
+    task_id = _make_task()
+    saved = _make_valid_safe_plan(task_id)
+    _insert_raw_repair_row(task_id, json.dumps(saved, ensure_ascii=False))
+    conn = _get_connection()
+    try:
+        conn.execute("UPDATE repair_results SET policy_version = ? WHERE task_id = ?", ("different", task_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(RepairPlanInternalError, match="policy_version JSON/DB mismatch"):
+        get_repair_result(task_id)
+    response = client.get(f"/api/check/{task_id}/repair-plan")
+    assert response.status_code == 500
+    assert response.json()["detail"]["error_code"] == REPAIR_PLAN_INTERNAL_ERROR
+
+
+def test_valid_filename_does_not_break_repair_plan_generation(client):
+    task_id = _make_task()
+    plan = _make_valid_safe_plan(task_id)
+    plan["repair_groups"][0]["related_files"] = ["src/owner.py"]
+    saved = serialize_repair_plan(
+        task_id, plan, plan["source_scan_updated_at"], plan["source_assessment_updated_at"],
+        plan["source_assessment_policy_version"], plan["created_at"], plan["updated_at"],
+    )
+    _insert_raw_repair_row(task_id, json.dumps(saved, ensure_ascii=False))
+    response = client.get(f"/api/check/{task_id}/repair-plan")
+    assert response.status_code == 200
+    assert response.json()["repair_groups"][0]["related_files"] == ["src/owner.py"]
+    assert '"<redacted-path>"' in response.json()["agent_prompt"]
 
 
 # ---------------------------------------------------------------------------
@@ -1093,6 +1148,9 @@ class TestSnapshotIdentitySerialization:
         # Assemble matching db_columns from safe_plan
         db_columns = {
             "task_id": safe["task_id"],
+            "schema_version": safe["schema_version"],
+            "policy_version": safe["policy_version"],
+            "repair_scope": safe["repair_scope"],
             "plan_status": safe["plan_status"],
             "total_repair_groups": safe["summary"]["total_repair_groups"],
             "blocking_repair_groups": safe["summary"]["blocking_repair_groups"],
@@ -1614,6 +1672,9 @@ class TestPathSafetyOrdering:
         # Assemble matching db_columns from safe_plan
         db_columns = {
             "task_id": safe["task_id"],
+            "schema_version": safe["schema_version"],
+            "policy_version": safe["policy_version"],
+            "repair_scope": safe["repair_scope"],
             "plan_status": safe["plan_status"],
             "total_repair_groups": safe["summary"]["total_repair_groups"],
             "blocking_repair_groups": safe["summary"]["blocking_repair_groups"],

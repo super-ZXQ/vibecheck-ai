@@ -1,18 +1,15 @@
 # Public Deployment Notes
 
-## Capability statement (must stay honest)
+## Deployment scope
 
 VibeCheck production mode is:
 
-- **Single-instance bounded concurrency** (default `MAX_RUNNING_TASKS=2`,
-  one uvicorn worker — see "Task execution knobs")
-- **PostgreSQL 16** persistence — not a distributed queue, no broker
-- Safe input handling + reliable background tasks as the engineering core
-- **Not** LangGraph / RAG / Text-to-SQL / Kafka / Kubernetes
+- API and Worker services run independently with private temporary files.
+- PostgreSQL 16 persists tasks, reports and encrypted pending inputs and enforces the shared
+  `MAX_RUNNING_TASKS` limit (default 2).
 
-Load and fault numbers in docs come from **local synthetic** experiments and
-**mocked** GitHub/LLM failures — not live business traffic — unless a future
-deployment record says otherwise.
+Load and fault results in the documentation come from synthetic experiments
+and mocked GitHub and LLM failures.
 
 ## Schema migration
 
@@ -23,11 +20,15 @@ applied. Apply migrations before starting the backend:
 ```
 docker compose --env-file production.env -f docker-compose.production.yml up -d --wait postgres
 docker compose --env-file production.env -f docker-compose.production.yml run --build --rm backend alembic upgrade head
-docker compose --env-file production.env -f docker-compose.production.yml up --build -d --wait backend frontend
+docker compose --env-file production.env -f docker-compose.production.yml up --build -d --wait backend worker frontend
 ```
 
 An incomplete schema prevents startup. Run step 2 before starting the API or
 upgrading an existing production database.
+
+When upgrading from the shared memory mount, let queued or running local
+uploads finish, then stop the old API and Worker before applying
+`0007_task_inputs` and starting the new services.
 
 ## Required production config
 
@@ -38,6 +39,16 @@ See `production.env.example`. Backend refuses to start in `production` when:
 - `DATABASE_URL` still uses the development `vibecheck:vibecheck` credentials
 - Trusted hosts omit `127.0.0.1` or contain `*`
 - CORS uses wildcard
+- Split deployment lacks handoff configuration. The production Compose file
+  requires `TASK_HANDOFF_KEY`.
+
+Generate a 32-byte key with `python3 -c 'import secrets; print(secrets.token_hex(32))'`.
+Keep the key outside database backups and provide the same value to every API
+and Worker instance. Finish outstanding tasks before replacing it. A worker
+with an incompatible key leaves the affected tasks queued and reports
+`key_mismatch` in its readiness response. Allocate
+space for encrypted uploads and PostgreSQL WAL alongside reports. Backup
+copies of encrypted pending inputs follow the database backup policy.
 
 ## Database connections
 
@@ -107,11 +118,13 @@ clients could then spoof `X-Forwarded-For` and bypass the per-IP limit.
 | `GET /api/health` | Liveness |
 | `GET /api/ready` | DB readiness + dependency degradation |
 | `GET /metrics` | Prometheus text (no high-cardinality labels) |
+| Worker `GET /health`, `GET /ready`, `GET /metrics` | Internal process liveness, DB readiness, and execution metrics |
 
 ## BYOK
 
-User LLM keys are process-memory only. After restart they are gone; scan
-results remain valid; LLM stage falls back to templates with `source=fallback`.
+The API seals user-supplied LLM credentials before committing the task. The
+Worker opens them in memory for the LLM stages. Credentials have a four-hour
+expiration and are removed when their task reaches terminal status.
 
 ## Task ownership header
 
@@ -138,8 +151,9 @@ keep it or browsers cannot send it across origins.
 
 ## Restart behavior
 
-Crash-safe: expired leases re-queue; pending tasks stay pending. Operators
-should not expect `SERVICE_RESTARTED` force-fail of the whole queue.
+Expired leases re-queue and pending tasks stay pending. Retain the PostgreSQL
+volume and task input key when recreating the stack. Workers restore accepted
+uploads from the database and write reports under the same task ID.
 
 ## TLS / reverse proxy
 
@@ -151,6 +165,6 @@ HTTPS origins and append public hostnames to `TRUSTED_HOSTS`. Keep
 
 - Accounts: task ownership is per browser, not per person, and cannot be
   recovered if the browser's localStorage is cleared
-- Horizontal scale-out of the task queue
+- Multi-host deployment orchestration and production capacity benchmarks
 - Exactly-once external side effects across multiple replicas
 - Real production traffic SLOs

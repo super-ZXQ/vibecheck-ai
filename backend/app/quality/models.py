@@ -18,8 +18,10 @@ DIMENSION_FRONTEND_DEAD_CODE = "frontend_dead_code"
 DIMENSION_FONT_LICENSE = "font_license_compliance"
 DIMENSION_BACKEND_ROUTES = "backend_route_audit"
 DIMENSION_BACKEND_COMMENTS = "backend_comment_quality"
+DIMENSION_SOURCE_QUALITY = "source_quality"
 
 DIMENSIONS = (
+    DIMENSION_SOURCE_QUALITY,
     DIMENSION_FRONTEND_DEAD_CODE,
     DIMENSION_FONT_LICENSE,
     DIMENSION_BACKEND_ROUTES,
@@ -27,6 +29,7 @@ DIMENSIONS = (
 )
 
 DIMENSION_LABELS = {
+    DIMENSION_SOURCE_QUALITY: "源码缺陷与可维护性",
     DIMENSION_FRONTEND_DEAD_CODE: "前端死代码",
     DIMENSION_FONT_LICENSE: "字体合规",
     DIMENSION_BACKEND_ROUTES: "后端路由审计",
@@ -153,7 +156,7 @@ class QualityItem:
             "item_id": self.item_id,
             "dimension": self.dimension,
             "category": self.category,
-            "conclusion": self.conclusion,
+            "conclusion": _safe_text(self.conclusion, limit=200),
             "confidence": self.confidence,
             "severity": self.severity,
             "title": _safe_text(self.title, limit=200),

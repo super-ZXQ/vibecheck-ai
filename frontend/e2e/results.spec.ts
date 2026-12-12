@@ -34,11 +34,10 @@ test.describe("All results success", () => {
 
     // Verify score summary is shown
     await expect(page.locator(".score-number")).toContainText("45");
-    await expect(page.locator(".score-verdict")).toContainText("不推荐上线");
+    await expect(page.locator(".score-verdict")).toHaveText("风险较高");
+    await expect(page.getByRole("region", { name: "上线判定" })).toContainText("待重新检测");
 
-    // The headline scores blocking issues only; calling it a security score
-    // implied a blend across dimensions that the backend does not compute.
-    await expect(page.locator(".stage-label").first()).toHaveText("阻断项评分");
+    await expect(page.locator(".stage-label").first()).toHaveText("敏感信息评分");
     await expect(page.locator("body")).not.toContainText("安全评分");
 
     // Verify scan results tab is active and has content

@@ -9,9 +9,15 @@ from datetime import timedelta
 import pytest
 
 from app.core.config import settings
+from app.db.models import LlmAnalysisResultRow, QualityCheckResultRow
 from app.db.repositories import tasks as task_repo
 from app.db.session import get_session_factory
 from app.services import task_manager
+from app.services.result_repository import (
+    ResultClaimLost,
+    publish_for_attempt,
+    save_llm_analysis_sync,
+)
 from app.services.task_manager import utc_now
 from tests.conftest import save_empty_scan_for_task
 
@@ -53,6 +59,7 @@ async def _claim_id(task_id: str, token: str) -> object | None:
 @pytest.mark.asyncio
 async def test_concurrent_claim_unique(monkeypatch):
     monkeypatch.setattr(settings, "max_pending_tasks", 50)
+    monkeypatch.setattr(settings, "max_running_tasks", 20)
     monkeypatch.setattr(settings, "app_env", "test")
     # Isolate: only claim tasks created in this test.
     created_ids = set()
@@ -75,6 +82,93 @@ async def test_concurrent_claim_unique(monkeypatch):
     await asyncio.gather(*[worker(f"w{i}") for i in range(8)])
     assert len(claimed) == len(set(claimed))
     assert set(claimed) == created_ids
+
+
+@pytest.mark.asyncio
+async def test_concurrent_claims_share_one_database_budget(monkeypatch):
+    monkeypatch.setattr(settings, "max_running_tasks", 2)
+    for i in range(6):
+        await task_manager.create_task_async(f"https://github.com/u/slot-{i}", "u", f"slot-{i}")
+
+    tokens = [f"dispatcher-{i}" for i in range(8)]
+    claims = await asyncio.gather(*(task_manager.claim_next_pending_async(token) for token in tokens))
+    successful = [claim for claim in claims if claim is not None]
+    assert len(successful) == await task_manager.get_running_count_async() == 2
+    assert await task_manager.get_pending_count_async() == 4
+
+    first = successful[0]
+    assert await task_manager.mark_completed_async(first.id, 1, 1, "repo", worker_id=first.worker_id)
+    assert await task_manager.claim_next_pending_async("available-slot") is not None
+    assert await task_manager.get_running_count_async() == 2
+
+
+@pytest.mark.asyncio
+async def test_concurrent_repeats_coalesce_when_first_submission_fills_queue(monkeypatch):
+    monkeypatch.setattr(settings, "max_pending_tasks", 1)
+    submissions = await asyncio.gather(*(
+        task_manager.admit_repo_task_async("https://github.com/u/same", "u", "same")
+        for _ in range(6)
+    ))
+
+    assert len({task.id for task, _ in submissions}) == 1
+    assert sum(created for _, created in submissions) == 1
+    assert await task_manager.get_pending_count_async() == 1
+
+
+@pytest.mark.asyncio
+async def test_retry_uses_attempt_limit_persisted_on_the_task():
+    task = await task_manager.create_task_async("https://github.com/u/retry", "u", "retry", max_attempts=2)
+    assert await _claim_id(task.id, "first") is not None
+    assert await task_manager.fail_or_retry_async(task.id, "INTERNAL_ERROR", worker_id="first") == "pending"
+
+    async with get_session_factory()() as session:
+        row = await session.get(task_repo.TaskRow, task.id)
+        row.next_attempt_at = None
+        await session.commit()
+
+    assert await _claim_id(task.id, "second") is not None
+    assert await task_manager.fail_or_retry_async(task.id, "INTERNAL_ERROR", worker_id="second") == "failed"
+
+
+@pytest.mark.asyncio
+async def test_reclaimed_task_rejects_late_results_and_drops_old_optional_reports():
+    task = await task_manager.create_task_async("https://github.com/u/attempt", "u", "attempt", max_attempts=2)
+    assert await _claim_id(task.id, "previous") is not None
+    await asyncio.to_thread(
+        publish_for_attempt, task.id, "previous", save_llm_analysis_sync, {"analysis_json": {"attempt": 1}},
+    )
+    async with get_session_factory()() as session:
+        row = await session.get(task_repo.TaskRow, task.id)
+        row.lease_expires_at = utc_now() - timedelta(seconds=1)
+        session.add(QualityCheckResultRow(
+            task_id=task.id, schema_version=1, overall_status="completed",
+            block_statuses_json="{}", quality_json="{}", total_items=0,
+            manual_items=0, fixable_items=0, source_scan_updated_at=utc_now().isoformat(),
+            created_at=utc_now(), updated_at=utc_now(),
+        ))
+        await session.commit()
+
+    assert not await task_manager.touch_heartbeat_async(task.id, "previous")
+    with pytest.raises(ResultClaimLost):
+        await asyncio.to_thread(
+            publish_for_attempt, task.id, "previous", save_llm_analysis_sync, {"analysis_json": {"attempt": 0}},
+        )
+    assert (await task_manager.recover_expired_tasks_async())["requeued"] == 1
+    assert await _claim_id(task.id, "current") is not None
+    async with get_session_factory()() as session:
+        assert await session.get(LlmAnalysisResultRow, task.id) is None
+        assert await session.get(QualityCheckResultRow, task.id) is None
+
+    await asyncio.to_thread(
+        publish_for_attempt, task.id, "current", save_llm_analysis_sync, {"analysis_json": {"attempt": 2}},
+    )
+    with pytest.raises(ResultClaimLost):
+        await asyncio.to_thread(
+            publish_for_attempt, task.id, "previous", save_llm_analysis_sync, {"analysis_json": {"attempt": 1}},
+        )
+    async with get_session_factory()() as session:
+        result = await session.get(LlmAnalysisResultRow, task.id)
+        assert result is not None and result.analysis_json == '{"attempt": 2}'
 
 
 @pytest.mark.asyncio

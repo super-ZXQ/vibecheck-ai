@@ -15,14 +15,15 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.error_codes import DEAD_TASK, TASK_CANCELLED, get_error_message
 from app.core.scanner_version import SCANNER_VERSION
 from app.core.task_access import hash_submitter_key
-from app.db.models import TaskRow
+from app.core.task_handoff import configured_handoff_key_id
+from app.db.models import TaskInputRow, TaskRow
 from app.services import metrics as metrics_mod
 from app.services.task_errors import category_for_error_code, decide_retry
 
@@ -41,6 +42,8 @@ TERMINAL_STATUSES = frozenset(
     {STATUS_COMPLETED, STATUS_FAILED, STATUS_CANCELLED, STATUS_DEAD}
 )
 _API_FAILED_STATUSES = frozenset({STATUS_FAILED, STATUS_CANCELLED, STATUS_DEAD})
+_QUEUE_ADMISSION_LOCK = 747123
+_RUNNING_SLOTS_LOCK = 747124
 
 
 class QueueCapacityError(Exception):
@@ -263,7 +266,29 @@ def _claimable_filter(now: datetime):
         TaskRow.status == STATUS_PENDING,
         TaskRow.cancelled_at.is_(None),
         or_(TaskRow.next_attempt_at.is_(None), TaskRow.next_attempt_at <= now),
+        or_(TaskRow.handoff_key_id.is_(None), TaskRow.handoff_key_id == configured_handoff_key_id()),
     )
+
+
+async def _find_active_repo_submission(
+    session: AsyncSession, coalesce_key: str, normalized_repo: str, version: str, submitter_key: str | None,
+) -> TaskRow | None:
+    current = await session.execute(select(TaskRow).where(
+        TaskRow.deduplication_key == coalesce_key,
+        TaskRow.status.in_((STATUS_PENDING, STATUS_RUNNING)),
+    ))
+    existing = current.scalars().first()
+    if existing is not None:
+        return existing
+
+    # Match active tasks written before the coalescing key was introduced.
+    candidates = await session.scalars(select(TaskRow).where(
+        TaskRow.status.in_((STATUS_PENDING, STATUS_RUNNING)),
+        TaskRow.scanner_version == version,
+        TaskRow.allow_result_reuse.is_(True),
+        _same_submitter_filter(submitter_key),
+    ))
+    return next((row for row in candidates if normalize_repo_url(row.repo_url) == normalized_repo), None)
 
 
 async def admit_repo_task(
@@ -277,6 +302,7 @@ async def admit_repo_task(
     submitter_key: str | None = None,
     task_id: str | None = None,
     allow_result_reuse: bool = True,
+    handoff_key_id: str | None = None,
 ) -> tuple[TaskRecord, bool]:
     """Atomic coalesce-or-create for public repository tasks.
 
@@ -289,40 +315,21 @@ async def admit_repo_task(
     normalized = normalize_repo_url(repo_url)
     now = utc_now()
 
+    # Check for an existing submission after taking the capacity lock, so
+    # concurrent repeats can coalesce even when the first one fills the queue.
+    if session.bind is not None and session.bind.dialect.name == "postgresql":
+        await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _QUEUE_ADMISSION_LOCK})
+
     # Coalesce key for active GitHub tasks before commit SHA is known.
     # The owner scope keeps concurrent identical submissions separate per
     # browser while still merging repeats from the same browser.
     coalesce_key = None
     if allow_result_reuse:
         coalesce_key = f"{normalized}|active|{version}|{_admission_scope(submitter_key)}"
-        result = await session.execute(
-            select(TaskRow).where(
-                TaskRow.deduplication_key == coalesce_key,
-                TaskRow.status.in_((STATUS_PENDING, STATUS_RUNNING)),
-            )
-        )
-        existing = result.scalars().first()
+        existing = await _find_active_repo_submission(session, coalesce_key, normalized, version, submitter_key)
         if existing is not None:
             return TaskRecord.from_row(existing), False
-        # Fallback for active tasks written before the coalescing key.
-        result = await session.execute(
-            select(TaskRow).where(
-                TaskRow.status.in_((STATUS_PENDING, STATUS_RUNNING)),
-                TaskRow.scanner_version == version,
-                TaskRow.allow_result_reuse.is_(True),
-                _same_submitter_filter(submitter_key),
-            )
-        )
-        for row in result.scalars():
-            if normalize_repo_url(row.repo_url) == normalized:
-                return TaskRecord.from_row(row), False
 
-    # Serialize admission count+insert (PostgreSQL transaction advisory lock).
-    try:
-        from sqlalchemy import text as _text
-        await session.execute(_text("SELECT pg_advisory_xact_lock(747123)"))
-    except Exception:
-        pass
     pending = await session.execute(
         select(func.count()).select_from(TaskRow).where(TaskRow.status == STATUS_PENDING)
     )
@@ -346,6 +353,7 @@ async def admit_repo_task(
         deduplication_key=coalesce_key,
         submitter_key=submitter_key,
         allow_result_reuse=allow_result_reuse,
+        handoff_key_id=handoff_key_id,
     )
     try:
         session.add(row)
@@ -377,14 +385,12 @@ async def admit_upload_task(
     max_attempts: int | None = None,
     submitter_key: str | None = None,
     task_id: str | None = None,
+    handoff_key_id: str | None = None,
 ) -> TaskRecord:
     submitter_key = _owner_digest(submitter_key)
     now = utc_now()
-    try:
-        from sqlalchemy import text as _text
-        await session.execute(_text("SELECT pg_advisory_xact_lock(747123)"))
-    except Exception:
-        pass
+    if session.bind is not None and session.bind.dialect.name == "postgresql":
+        await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _QUEUE_ADMISSION_LOCK})
     pending = await session.execute(
         select(func.count()).select_from(TaskRow).where(TaskRow.status == STATUS_PENDING)
     )
@@ -405,10 +411,23 @@ async def admit_upload_task(
         scanner_version=SCANNER_VERSION,
         submitter_key=submitter_key,
         allow_result_reuse=False,
+        handoff_key_id=handoff_key_id,
     )
     session.add(row)
     await session.flush()
     return TaskRecord.from_row(row)
+
+
+async def has_incompatible_task_inputs(session: AsyncSession) -> bool:
+    """Detect active work that this deployment's input key cannot decrypt."""
+    task = await session.scalar(
+        select(TaskRow.id).where(
+            TaskRow.status.in_((STATUS_PENDING, STATUS_RUNNING)),
+            TaskRow.handoff_key_id.is_not(None),
+            TaskRow.handoff_key_id.is_distinct_from(configured_handoff_key_id()),
+        ).limit(1)
+    )
+    return task is not None
 
 
 async def get_task(session: AsyncSession, task_id: str) -> TaskRecord | None:
@@ -439,11 +458,15 @@ async def has_claimable_pending(session: AsyncSession) -> bool:
 
 
 async def claim_next_pending(session: AsyncSession, worker_id: str) -> TaskRecord | None:
-    """Atomic claim: SELECT ... FOR UPDATE SKIP LOCKED then UPDATE running."""
-    now = utc_now()
-    lease_expires = _iso_plus_seconds(settings.task_lease_seconds)
-
+    """Claim within the shared PostgreSQL running-task budget."""
     dialect = session.bind.dialect.name if session.bind is not None else ""
+    if dialect == "postgresql":
+        await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _RUNNING_SLOTS_LOCK})
+    if await get_running_count(session) >= settings.max_running_tasks:
+        return None
+
+    now = utc_now()
+    lease_expires = now + timedelta(seconds=settings.task_lease_seconds)
     stmt = (
         select(TaskRow)
         .where(_claimable_filter(now))
@@ -500,6 +523,7 @@ async def touch_heartbeat(
             TaskRow.id == task_id,
             TaskRow.status == STATUS_RUNNING,
             TaskRow.worker_id == worker_id,
+            TaskRow.lease_expires_at > now,
             TaskRow.cancelled_at.is_(None),
         ]
     result = await session.execute(
@@ -532,13 +556,17 @@ async def mark_running(
         TaskRow.cancelled_at.is_(None),
     ]
     if worker_id is not None:
-        conditions.append(TaskRow.worker_id == worker_id)
+        conditions.extend((TaskRow.worker_id == worker_id, TaskRow.lease_expires_at > now))
     result = await session.execute(
         update(TaskRow)
         .where(*conditions)
         .values(status=STATUS_RUNNING, stage=stage, progress=progress, updated_at=now)
     )
     return result.rowcount == 1
+
+
+async def _discard_task_input(session: AsyncSession, task_id: str) -> None:
+    await session.execute(delete(TaskInputRow).where(TaskInputRow.task_id == task_id))
 
 
 async def mark_completed(
@@ -565,7 +593,7 @@ async def mark_completed(
     # A claim token fences the write: ownership must still hold, and a task
     # the reaper requeued (worker_id NULL) no longer belongs to its old worker.
     if worker_id is not None:
-        conditions.append(TaskRow.worker_id == worker_id)
+        conditions.extend((TaskRow.worker_id == worker_id, TaskRow.lease_expires_at > now))
     values: dict[str, Any] = {
         "status": STATUS_COMPLETED,
         "stage": STAGE_FINISHED,
@@ -593,6 +621,7 @@ async def mark_completed(
     result = await session.execute(update(TaskRow).where(*conditions).values(**values))
     changed = result.rowcount == 1
     if changed:
+        await _discard_task_input(session, task_id)
         metrics_mod.inc_counter("vibecheck_tasks_total", {"status": STATUS_COMPLETED})
     return changed
 
@@ -618,7 +647,7 @@ async def mark_failed(
         TaskRow.cancelled_at.is_(None),
     ]
     if worker_id is not None:
-        conditions.append(TaskRow.worker_id == worker_id)
+        conditions.extend((TaskRow.worker_id == worker_id, TaskRow.lease_expires_at > now))
     category = failure_category or category_for_error_code(error_code)
     result = await session.execute(
         update(TaskRow)
@@ -637,6 +666,7 @@ async def mark_failed(
     )
     changed = result.rowcount == 1
     if changed:
+        await _discard_task_input(session, task_id)
         metrics_mod.inc_counter("vibecheck_tasks_total", {"status": STATUS_FAILED})
     return changed
 
@@ -679,6 +709,7 @@ async def mark_dead(
     )
     changed = result.rowcount == 1
     if changed:
+        await _discard_task_input(session, task_id)
         metrics_mod.inc_counter("vibecheck_tasks_total", {"status": STATUS_DEAD})
     return changed
 
@@ -707,6 +738,7 @@ async def request_cancel(session: AsyncSession, task_id: str) -> str:
             )
         )
         if result.rowcount == 1:
+            await _discard_task_input(session, task_id)
             metrics_mod.inc_counter(
                 "vibecheck_tasks_total", {"status": STATUS_CANCELLED}
             )
@@ -722,14 +754,21 @@ async def request_cancel(session: AsyncSession, task_id: str) -> str:
     return STATUS_RUNNING
 
 
-async def mark_cancelled(session: AsyncSession, task_id: str) -> bool:
+async def mark_cancelled(
+    session: AsyncSession, task_id: str, *, worker_id: str | None = None,
+) -> bool:
     now = utc_now()
+    conditions = [TaskRow.id == task_id, TaskRow.status.not_in(TERMINAL_STATUSES)]
+    if worker_id is not None:
+        # A worker can acknowledge a persisted request on its own attempt.
+        conditions.extend((
+            TaskRow.status == STATUS_RUNNING,
+            TaskRow.worker_id == worker_id,
+            TaskRow.cancelled_at.is_not(None),
+        ))
     result = await session.execute(
         update(TaskRow)
-        .where(
-            TaskRow.id == task_id,
-            TaskRow.status.not_in(TERMINAL_STATUSES),
-        )
+        .where(*conditions)
         .values(
             status=STATUS_CANCELLED,
             stage=STAGE_FINISHED,
@@ -744,6 +783,7 @@ async def mark_cancelled(session: AsyncSession, task_id: str) -> bool:
     )
     changed = result.rowcount == 1
     if changed:
+        await _discard_task_input(session, task_id)
         metrics_mod.inc_counter("vibecheck_tasks_total", {"status": STATUS_CANCELLED})
         metrics_mod.inc_counter("vibecheck_cancelled_tasks_total")
     return changed
@@ -766,6 +806,8 @@ async def fail_or_retry(
     row = await session.get(TaskRow, task_id)
     if row is None:
         return STATUS_FAILED
+    if worker_id is not None and (row.status != STATUS_RUNNING or row.worker_id != worker_id):
+        return row.status
     if row.status in TERMINAL_STATUSES:
         return row.status
     if row.cancelled_at is not None:
@@ -775,13 +817,14 @@ async def fail_or_retry(
     category = failure_category or category_for_error_code(error_code)
     attempts_made = max(int(row.attempt_count or 0), 1)
     decision = decide_retry(
-        error_code=error_code, attempt_count=attempts_made, category=category
+        error_code=error_code, attempt_count=attempts_made, category=category,
+        max_attempts=row.max_attempts,
     )
     safe_message = error_message or get_error_message(error_code)
     now = utc_now()
 
     if not decision.should_retry:
-        await mark_failed(
+        changed = await mark_failed(
             session,
             task_id,
             error_code,
@@ -789,7 +832,10 @@ async def fail_or_retry(
             failure_category=category,
             worker_id=worker_id,
         )
-        return STATUS_FAILED
+        if changed:
+            return STATUS_FAILED
+        await session.refresh(row)
+        return row.status
 
     conditions = [
         TaskRow.id == task_id,
@@ -797,7 +843,11 @@ async def fail_or_retry(
         TaskRow.cancelled_at.is_(None),
     ]
     if worker_id is not None:
-        conditions.append(or_(TaskRow.worker_id.is_(None), TaskRow.worker_id == worker_id))
+        conditions.extend((
+            TaskRow.status == STATUS_RUNNING,
+            TaskRow.worker_id == worker_id,
+            TaskRow.lease_expires_at > now,
+        ))
     result = await session.execute(
         update(TaskRow)
         .where(*conditions)
@@ -817,12 +867,12 @@ async def fail_or_retry(
     if result.rowcount == 1:
         metrics_mod.inc_counter("vibecheck_retries_total", {"category": category})
         return STATUS_PENDING
-    current = await session.get(TaskRow, task_id)
-    return current.status if current else STATUS_FAILED
+    await session.refresh(row)
+    return row.status
 
 
 async def set_resolved_commit_sha(
-    session: AsyncSession, task_id: str, commit_sha: str | None
+    session: AsyncSession, task_id: str, commit_sha: str | None, *, worker_id: str | None = None
 ) -> None:
     if not commit_sha:
         return
@@ -842,9 +892,15 @@ async def set_resolved_commit_sha(
         values["deduplication_key"] = build_deduplication_key(
             row.repo_url, values["resolved_commit_sha"], row.scanner_version
         )
-    await session.execute(
-        update(TaskRow).where(TaskRow.id == task_id).values(**values)
-    )
+    conditions = [TaskRow.id == task_id]
+    if worker_id is not None:
+        conditions.extend((
+            TaskRow.status == STATUS_RUNNING,
+            TaskRow.worker_id == worker_id,
+            TaskRow.lease_expires_at > utc_now(),
+            TaskRow.cancelled_at.is_(None),
+        ))
+    await session.execute(update(TaskRow).where(*conditions).values(**values))
 
 
 async def find_completed_by_dedup_key(
@@ -977,6 +1033,7 @@ async def recover_expired_tasks(session: AsyncSession) -> dict[str, int]:
                 .execution_options(synchronize_session=False)
             )
             if upd.rowcount:
+                await _discard_task_input(session, row.id)
                 stats["dead"] += 1
             else:
                 stats["skipped"] += 1

@@ -29,6 +29,7 @@ Schema version:
 from __future__ import annotations
 
 import json
+from pathlib import PurePosixPath
 from typing import Any
 
 from app.core.security.desensitize import mask_snippet, mask_untrusted_text
@@ -52,6 +53,16 @@ from app.scanner.base import (
 # --- Constants ---
 
 SCHEMA_VERSION = 2
+RELEASE_POLICY_VERSION = 1
+
+# Deployment findings from an explicit syntax/structure check can block a
+# release. Missing recommendations and heuristic detections need review.
+_RELEASE_DEPLOYMENT_BLOCKERS = frozenset({
+    "D006_DOCKER_MISSING_FROM",
+    "D010_INVALID_DEPLOYMENT_CONFIG",
+})
+_RELEASE_GROUP_LIMIT = 100
+_REVIEW_GROUP_LIMIT = 6
 
 # Stable field order for Finding serialization (deterministic JSON output).
 _FINDING_FIELDS = (
@@ -460,6 +471,68 @@ def scope_summary_to_sensitive_data(
     return scoped
 
 
+def _group_release_findings(findings: list[Finding], limit: int) -> list[dict[str, Any]]:
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for finding in sorted(findings, key=lambda item: (
+        _SEVERITY_ORDER[item.severity], item.file_path, item.rule_id, item.line_start or 0,
+    )):
+        path = _safe_path(finding.file_path) or ""
+        key = (finding.rule_id, path)
+        if key in groups:
+            groups[key]["count"] += 1
+        elif len(groups) < limit:
+            groups[key] = {
+                "rule_id": finding.rule_id,
+                "rule_name": finding.rule_name,
+                "file_path": path,
+                "line_start": finding.line_start,
+                "count": 1,
+            }
+    return list(groups.values())
+
+
+def _build_release_assessment(scan_result: ScanResult) -> dict[str, Any]:
+    from app.core.config import settings
+
+    blockers = []
+    review = []
+    for finding in scan_result.findings:
+        if finding.is_blocking or finding.rule_id in _RELEASE_DEPLOYMENT_BLOCKERS:
+            blockers.append(finding)
+        elif (
+            finding.rule_id in {"R005_PRIVATE_KEY", "D001_PRODUCTION_START"}
+            or finding.severity in {Severity.HIGH, Severity.CRITICAL}
+        ):
+            review.append(finding)
+
+    binary_extensions = set(settings.scan_binary_extensions)
+    coverage_complete = (
+        scan_result.total_files_scanned > 0
+        and not scan_result.scan_errors
+        and all(
+            item.reason == "binary"
+            and PurePosixPath(item.file_path).suffix.lower() in binary_extensions
+            for item in scan_result.skipped_files
+        )
+    )
+    status = "no_blockers_found"
+    if blockers:
+        status = "blocked"
+    elif review or not coverage_complete:
+        status = "review_required"
+    groups = _group_release_findings(blockers, _RELEASE_GROUP_LIMIT)
+    return {
+        "policy_version": RELEASE_POLICY_VERSION,
+        "status": status,
+        "blocker_count": len(blockers),
+        "blockers": groups,
+        "blockers_truncated": sum(group["count"] for group in groups) < len(blockers),
+        "review_count": len(review),
+        "review_items": _group_release_findings(review, _REVIEW_GROUP_LIMIT),
+        "coverage_complete": coverage_complete,
+    }
+
+
 def serialize_scan_result(scan_result: ScanResult) -> dict:
     """Convert a ScanResult to a safe, deterministic dict for persistence.
 
@@ -485,7 +558,8 @@ def serialize_scan_result(scan_result: ScanResult) -> dict:
             "notices": [...],
             "skipped_files": [...],
             "scan_errors": [...],
-            "summary": {...}
+            "summary": {...},
+            "release_assessment": {...}
         }
     """
     from app.core.config import settings
@@ -534,6 +608,7 @@ def serialize_scan_result(scan_result: ScanResult) -> dict:
         "skipped_files": skipped_list,
         "scan_errors": errors_list,
         "summary": summary,
+        "release_assessment": _build_release_assessment(scan_result),
     }
 
 

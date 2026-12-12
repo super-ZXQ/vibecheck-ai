@@ -4,7 +4,7 @@ Behavior contract from the SQLite era is preserved:
 - Task statuses: pending/running/completed/failed/cancelled/dead
 - Lease, heartbeat, attempt, dedup, cancel fields
 - Result tables store only desensitized JSON snapshots
-- BYOK API keys are NEVER columns
+- Durable task inputs are stored as authenticated ciphertext
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     text,
@@ -87,9 +88,22 @@ class TaskRow(Base):
     allow_result_reuse: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
     reused_from_task_id: Mapped[str | None] = mapped_column(String(36))
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    handoff_key_id: Mapped[str | None] = mapped_column(String(64))
     # SHA-256 digest of the browser's X-Submitter-Key (never the raw key);
     # NULL = no owner recorded.
     submitter_key: Mapped[str | None] = mapped_column(String(64))
+
+
+class TaskInputRow(Base):
+    __tablename__ = "task_inputs"
+
+    task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("tasks.id", ondelete="CASCADE", deferrable=True, initially="DEFERRED"), primary_key=True,
+    )
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    position: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ScanResultRow(Base):

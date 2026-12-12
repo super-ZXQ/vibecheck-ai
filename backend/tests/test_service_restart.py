@@ -191,8 +191,9 @@ class TestLeaseRecovery:
         assert s2["requeued"] == 0
         assert task_manager.get_task(task.id).status == "pending"
 
-    def test_atomic_claim_unique_under_concurrency(self, test_db):
+    def test_atomic_claim_unique_under_concurrency(self, test_db, monkeypatch):
         """Two claimers must never claim the same task."""
+        monkeypatch.setattr("app.core.config.settings.max_running_tasks", 5)
         for i in range(5):
             task_manager.create_task(
                 f"https://github.com/user/repo{i}",
