@@ -283,6 +283,7 @@ export function useCheckTask(options?: UseCheckTaskOptions): UseCheckTaskResult 
           expireSession(session);
           return;
         }
+        if (session.deadlineTimer === null) startPollingDeadline(session);
 
         const pollTimer = setTimeout(
           () => {
@@ -308,6 +309,7 @@ export function useCheckTask(options?: UseCheckTaskOptions): UseCheckTaskResult 
         setTaskStatus(status);
 
         if (status.status === "completed") {
+          clearSessionTimers(session);
           await loadResults(id, session);
           return;
         }
@@ -338,11 +340,13 @@ export function useCheckTask(options?: UseCheckTaskOptions): UseCheckTaskResult 
       }
     },
     [
+      clearSessionTimers,
       expireSession,
       isSessionActive,
       loadResults,
       pollIntervalMs,
       pollTimeoutMs,
+      startPollingDeadline,
       stopSession,
     ],
   );

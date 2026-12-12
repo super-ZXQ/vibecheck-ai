@@ -185,6 +185,27 @@ test.describe("Network error retry", () => {
     await expect(page).toHaveURL(`/check/${TEST_TASK_ID}`);
   });
 
+  test("retrying a temporarily unavailable report keeps the original deadline", async ({ page }) => {
+    await page.clock.install();
+    let statusRequests = 0;
+    await page.route(`${API_BASE}/api/check/${TEST_TASK_ID}`, (route) => {
+      statusRequests++;
+      if (statusRequests === 1) {
+        return route.fulfill({ status: 200, json: mockCompletedStatus });
+      }
+    });
+    await mockAllResults(page, { qualityReportStatus: 503 });
+    const reportResponse = page.waitForResponse(`${API_BASE}/api/check/${TEST_TASK_ID}/quality-report`);
+
+    await page.goto(`/check/${TEST_TASK_ID}`);
+    expect((await reportResponse).status()).toBe(503);
+    await page.clock.fastForward(DEFAULT_POLL_TIMEOUT_MS - 6_000);
+    await expect.poll(() => statusRequests).toBe(2);
+
+    await page.clock.fastForward(6_001);
+    await expect(page.locator(".page-title")).toHaveText("检测超时");
+  });
+
   test("retries polling after network error and eventually succeeds", async ({ page }) => {
     let callCount = 0;
 

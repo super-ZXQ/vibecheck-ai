@@ -20,9 +20,9 @@ type ResponseHandler = (
   response: ServerResponse,
 ) => void;
 
-const FRONTEND_ORIGIN = "http://localhost:3000";
 const RAW_RESPONSE_MARKER = "RAW_RESPONSE_MARKER";
 
+let frontendOrigin: string;
 let server: Server;
 let responseHandler: ResponseHandler;
 let closedStreamingResponses = 0;
@@ -30,7 +30,7 @@ const openStreamingResponses = new Set<ServerResponse>();
 
 function corsHeaders() {
   return {
-    "Access-Control-Allow-Origin": FRONTEND_ORIGIN,
+    "Access-Control-Allow-Origin": frontendOrigin,
     // Mirror app/main.py's CORS allow_headers. The client sends the ownership
     // header on every task request; without it here the browser rejects the
     // preflight and none of these requests ever reach this server.
@@ -105,7 +105,8 @@ function handleCompletedTask(
 let serverReady = false;
 let unavailableReason = "";
 
-test.beforeAll(async () => {
+test.beforeAll(async ({}, testInfo) => {
+  frontendOrigin = new URL(testInfo.project.use.baseURL ?? "http://localhost:3000").origin;
   responseHandler = (_request, response) => {
     sendJson(response, 500, { detail: { error_code: "INTERNAL_ERROR" } });
   };
